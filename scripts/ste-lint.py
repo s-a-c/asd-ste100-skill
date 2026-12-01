@@ -209,12 +209,15 @@ def _mask_inline_code(text):
 OPEN_TAG_NONE = (False, '', False)
 
 
-def _fill_attribute_values(line, state):
+def _fill_attribute_values(line, source, state):
     """Return (LINE with its attribute values filled, the open-tag state at its end).
 
     LINE is a line of an HTML block, with code spans and autolinks masked already.
-    STATE is (in_tag, quote, show) as an earlier line of the block left them:
-    IN_TAG is True while an open tag is in progress, QUOTE is the quote an
+    SOURCE is the same line before that, at the same length: the walk reads it,
+    because a backtick in an attribute value would else hide the quote that
+    closes the value, and a backtick that opens a code span would else look like
+    one. STATE is (in_tag, quote, show) as an earlier line of the block left
+    them: IN_TAG is True while an open tag is in progress, QUOTE is the quote an
     attribute value is inside, '"' or "'", and SHOW is True when GitHub escapes
     the tag as text (tagfilter), so it shows the values. GitHub lets the white
     space between the parts of a tag hold a line break, so an open tag goes on
@@ -224,8 +227,8 @@ def _fill_attribute_values(line, state):
     out = list(line)
     in_tag, quote, show = state
     pos = 0
-    while pos < len(line):
-        ch = line[pos]
+    while pos < len(source):
+        ch = source[pos]
         if quote:
             if ch == quote:
                 quote = ''
@@ -234,28 +237,28 @@ def _fill_attribute_values(line, state):
             pos += 1
             continue
         if ch == '<':
-            name = re.match(r"</?([A-Za-z][A-Za-z0-9-]*)", line[pos:])
+            name = re.match(r"</?([A-Za-z][A-Za-z0-9-]*)", source[pos:])
             in_tag = True
             show = bool(name and name.group(1).lower() in FILTERED_TAGS)
         elif ch == '>' and in_tag:
             in_tag, show = False, False
         elif in_tag and ch == '=' and not show:
             # an attribute value follows: quoted, or bare up to the next space
-            after = line[pos + 1:].lstrip(" \t")
+            after = source[pos + 1:].lstrip(" \t")
             if after[:1] in "\"'":
                 q = after[0]
                 close = after.find(q, 1)
-                stop = len(line) if close < 0 else len(line) - len(after) + close + 1
+                stop = len(source) if close < 0 else len(source) - len(after) + close + 1
                 quote = '' if close >= 0 else q
             else:
-                stop = len(line) - len(after) + len(after.split(None, 1)[0])
+                stop = len(source) - len(after) + len(after.split(None, 1)[0])
             for i in range(pos, stop):
                 out[i] = "_"
             # The value is closed, or it runs on past the end of the line. Resume
             # at the first ">" of the rest of the value, if any, so the loop reads
             # it as the end of the tag, and the text after it as text. Else resume
             # right after the value, where that ">" can stand.
-            gt = line.find(">", pos + 1, stop) if not quote else -1
+            gt = source.find(">", pos + 1, stop) if not quote else -1
             pos = stop if gt < 0 else gt
             continue
         pos += 1
@@ -2275,7 +2278,7 @@ def lint(text, filename="<stdin>"):
                 # An open tag can go on after the end of its line, so the state is
                 # kept for the next line of the block. It is not in HIDDEN: an
                 # attribute value holds no emphasis marker GitHub would read.
-                line, open_tag = _fill_attribute_values(line, open_tag)
+                line, open_tag = _fill_attribute_values(line, segment, open_tag)
             elif is_table:
                 # a table cell holds its own spans and links
                 line = _mask_non_prose(_mask_code_spans(segment, 0, lambda run: False, hidden=hidden)[0],
@@ -3078,6 +3081,16 @@ def selftest():
                        ("<details>\n  <title style=\"x;\n    y\"> z\n\n- x\n\n</details>", [(2, 18)]),
                        # ... also when the line break comes before its first value
                        ("<details>\n  <title\n     style=\"x; y\"> z\n\n- x\n\n</details>", [(3, 14)]),
+                       # A backtick in an attribute value is an ordinary character in an HTML
+                       # block: it opens no code span. So the walk reads the line before its
+                       # code spans are masked, where the quotes of the value are intact.
+                       ("<details>\n<summary style=\"color:red;\" title=\"`\">text`</summary>\n</details>", []),
+                       ("<details>\n<span title=\"`\">x` prose; here \">\n</details>", [(2, 25)]),
+                       ("<details>\n<span style=\"a; b\"> `x; y` z; w\n</details>", [(2, 29)]),
+                       ("<details>\n<span title='`'>x` prose; here</span>\n</details>", [(2, 25)]),
+                       # ... and a value a backtick opens runs on past the end of its line
+                       ("<details>\n<span title=\"`\">\nx` prose; here \">\n</details>", [(3, 9)]),
+                       ("<details>\n<span title=\"`\nx` prose; here \">\n</details>", []),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
