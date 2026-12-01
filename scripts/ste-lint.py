@@ -2205,6 +2205,15 @@ def lint(text, filename="<stdin>"):
             if in_html:
                 # an HTML block has no Markdown links; backtick pairs stay blanked
                 line = _mask_non_prose(_mask_inline_code(segment), hidden)
+                # GitHub shows none of a tag's attribute values, in an HTML block as
+                # inline: the <summary style="a; b"> line of a generated table of contents
+                # holds CSS, not prose. A tag GitHub escapes as text (tagfilter) stays text.
+                # The ranges are filled here and not added to HIDDEN: an attribute value
+                # holds no emphasis marker GitHub would read, so the emphasis view is unchanged.
+                attribute_values = [value.span() for tag in INLINE_TAG.finditer(line)
+                                    if tag.group("name") and tag.group("name").lower() not in FILTERED_TAGS
+                                    for value in ATTRIBUTE_VALUE.finditer(line, tag.end("name"), tag.end())]
+                line = _fill(line, attribute_values)
             elif is_table:
                 # a table cell holds its own spans and links
                 line = _mask_non_prose(_mask_code_spans(segment, 0, lambda run: False, hidden=hidden)[0],
@@ -2985,6 +2994,15 @@ def selftest():
                        ("<b title='`'>`c; d`", []),
                        # GitHub shows no attribute of a tag
                        ("x <b a=\"`;`\">", []),
+                       # ... and not in an HTML block either, whose text GitHub shows.
+                       # The <summary style="..."> line of a generated table of contents is the
+                       # case in practice. Only the attribute value is filled: the text of a
+                       # tag's line stays prose, as "<p>Text with a; semicolon</p>" shows.
+                       ("<details>\n  <summary style=\"font-size: 1.25em; font-weight: bold; margin: 0;\">\n\n- [1. A](#1)\n\n</details>\n\nProse; here.", [(8, 6)]),
+                       ("<details>\n<p>Text with a; semicolon</p>\n\n- x\n\n</details>", [(2, 15)]),
+                       ("<details>\n<b>bold</b> and prose; here\n\n- x\n\n</details>", [(2, 22)]),
+                       # a tag GitHub escapes as text is text in an HTML block too
+                       ("<details>\n<title style=\"x;y\"> z\n\n- x\n\n</details>", [(2, 16)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
