@@ -203,10 +203,20 @@ def _mask_inline_code(text):
     return INLINE_CODE.sub(lambda match: " " * len(match.group(0)), text)
 
 
-# The open-tag state a line of an HTML block hands to the next: (an open tag is
-# in progress, the quote an attribute value is inside, and GitHub escapes the tag
-# as text, so it shows its values). See _fill_attribute_values.
-OPEN_TAG_NONE = (False, '', False)
+# The "=" of an attribute with its value on the next line. GitHub lets the white space
+# between the parts of a tag hold a line break, so the break can come after the "=".
+VALUE_PENDING = object()   # an "=" whose value is on the next line
+
+# An open tag of an HTML block, as one line hands it to the next: GitHub lets the
+# white space between the parts of a tag hold a line break. None while no tag is
+# open. OPEN is the quote a value cut off by the line break was opened with, or
+# VALUE_PENDING after an "=" whose value has not come yet, or '' for none.
+OPEN_TAG_NONE = (False, None, '')
+
+TAG_OPEN = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)")
+OPEN_QUOTE = re.compile(r"=[ \t]*(?P<quote>[\"'])")
+AFTER_EQUALS = re.compile(r"=[ \t]*")
+LEADING_QUOTE = re.compile(r"(?P<quote>[\"'])")
 
 
 def _fill_attribute_values(line, source, state):
@@ -216,53 +226,76 @@ def _fill_attribute_values(line, source, state):
     SOURCE is the same line before that, at the same length: the walk reads it,
     because a backtick in an attribute value would else hide the quote that
     closes the value, and a backtick that opens a code span would else look like
-    one. STATE is (in_tag, quote, show) as an earlier line of the block left
-    them: IN_TAG is True while an open tag is in progress, QUOTE is the quote an
-    attribute value is inside, '"' or "'", and SHOW is True when GitHub escapes
-    the tag as text (tagfilter), so it shows the values. GitHub lets the white
-    space between the parts of a tag hold a line break, so an open tag goes on
-    after the end of its line, and shows none of its attribute values on any
-    line. A ">" outside a quote ends the tag.
+    one. STATE is (inside, name, open) as the last line of the block left it: a
+    tag is open, the name it was opened with, and the value still to be read. In
+    an HTML block GitHub shows none of a tag's attribute values, on any line,
+    but a tag it escapes as text (tagfilter) shows them as they are. A ">" that
+    no quoted value holds ends the tag.
     """
     out = list(line)
-    in_tag, quote, show = state
+    inside, name, open_ = state
     pos = 0
+
+    def fill(a, b):
+        if name is None or name.lower() not in FILTERED_TAGS:
+            out[a:b] = "_" * (b - a)
+
+    if open_ is VALUE_PENDING:
+        # The last line ended at an "=": the value starts at this line's first
+        # character. Read it as it is read at an "=" below.
+        # The grammar starts at the "=", so it is matched on the line with one put in
+        # front; the match then runs one character past what the line holds.
+        value = ATTRIBUTE_VALUE.match("=" + source + "\0")
+        if value and value.end() > 1:
+            fill(0, value.end() - 1)
+            pos = value.end() - 1
+        else:
+            quote = LEADING_QUOTE.match(source)
+            close = source.find(quote.group("quote"), 1) if quote else -1
+            fill(0, len(source) if close < 0 else close + 1)
+            if close < 0:
+                return "".join(out), (True, name, quote.group("quote") if quote else "")
+            pos = close + 1
+    elif open_:
+        # The last line ended inside a quoted value: it closes on this one.
+        close = source.find(open_)
+        fill(0, len(source) if close < 0 else close + 1)
+        if close < 0:
+            return "".join(out), (True, name, open_)
+        pos = close + 1
+
     while pos < len(source):
         ch = source[pos]
-        if quote:
-            if ch == quote:
-                quote = ''
-            elif in_tag and not show:
-                out[pos] = "_"
+        if inside:
+            if ch == "=":
+                # ATTRIBUTE_VALUE holds the tag's grammar for a complete value: a
+                # quoted run, or a bare one that stops at white space and at ">",
+                # "<", "=", a quote and a backtick. So a ">" inside a closed quoted
+                # value is not the end of the tag, and the text after "data-x=a>"
+                # stays text.
+                value = ATTRIBUTE_VALUE.match(source, pos)
+                if value:
+                    fill(pos, value.end())
+                    pos = value.end()
+                    continue
+                # The value is cut off by the line break, or has its break after the
+                # "=": what is left of the line is the value, or its opening quote.
+                opened = OPEN_QUOTE.match(source, pos)
+                fill(pos, len(source))
+                rest = AFTER_EQUALS.match(source, pos).group()
+                nxt = opened.group("quote") if opened else (VALUE_PENDING if rest == "=" else "")
+                return "".join(out), (True, name, nxt)
+            if ch == ">":
+                inside, name = False, None
             pos += 1
             continue
-        if ch == '<':
-            name = re.match(r"</?([A-Za-z][A-Za-z0-9-]*)", source[pos:])
-            in_tag = True
-            show = bool(name and name.group(1).lower() in FILTERED_TAGS)
-        elif ch == '>' and in_tag:
-            in_tag, show = False, False
-        elif in_tag and ch == '=' and not show:
-            # an attribute value follows: quoted, or bare up to the next space
-            after = source[pos + 1:].lstrip(" \t")
-            if after[:1] in "\"'":
-                q = after[0]
-                close = after.find(q, 1)
-                stop = len(source) if close < 0 else len(source) - len(after) + close + 1
-                quote = '' if close >= 0 else q
-            else:
-                stop = len(source) - len(after) + len(after.split(None, 1)[0])
-            for i in range(pos, stop):
-                out[i] = "_"
-            # The value is closed, or it runs on past the end of the line. Resume
-            # at the first ">" of the rest of the value, if any, so the loop reads
-            # it as the end of the tag, and the text after it as text. Else resume
-            # right after the value, where that ">" can stand.
-            gt = source.find(">", pos + 1, stop) if not quote else -1
-            pos = stop if gt < 0 else gt
+        tag = TAG_OPEN.match(source, pos)
+        if tag:
+            inside, name = True, tag.group(1)
+            pos = tag.end()
             continue
         pos += 1
-    return "".join(out), (in_tag, quote, show)
+    return "".join(out), (inside, name, "")
 
 
 def _list_item(rest, list_indent, in_paragraph):
@@ -3091,6 +3124,17 @@ def selftest():
                        # ... and a value a backtick opens runs on past the end of its line
                        ("<details>\n<span title=\"`\">\nx` prose; here \">\n</details>", [(3, 9)]),
                        ("<details>\n<span title=\"`\nx` prose; here \">\n</details>", []),
+                       # The value can have its line break after the "=" too. The line then
+                       # ends at the "=", and the next line brings the value. (A walk that read
+                       # the line as "an opening quote follows the =" crashed here, on "".)
+                       ("<details>\n<div\n  style=\n  \"a; b\"> x\n</details>", []),
+                       ("<details>\n<div style=\n\"a; b\"> Text; here.\n</details>", [(3, 13)]),
+                       # A bare value stops at ">": the text after it is text.
+                       ("<details>\n<div data-x=a>Text; here.\n</details>", [(2, 19)]),
+                       # A ">" inside a closed quoted value does not end the tag.
+                       ("<details>\n<div title=\"a > b\" style=\"x; y\"> z; w\n</details>", [(2, 35)]),
+                       # An "=" in prose, outside a tag, opens no value.
+                       ("<details>\nx = y; z\n</details>", [(2, 6)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
