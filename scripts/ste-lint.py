@@ -217,6 +217,7 @@ TAG_OPEN = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)")
 OPEN_QUOTE = re.compile(r"=[ \t]*(?P<quote>[\"'])")
 AFTER_EQUALS = re.compile(r"=[ \t]*")
 LEADING_QUOTE = re.compile(r"(?P<quote>[\"'])")
+LEADING_SPACE = re.compile(r"[ 	]*")
 
 
 def _fill_attribute_values(line, source, state):
@@ -242,20 +243,23 @@ def _fill_attribute_values(line, source, state):
 
     if open_ is VALUE_PENDING:
         # The last line ended at an "=": the value starts at this line's first
-        # character. Read it as it is read at an "=" below.
-        # The grammar starts at the "=", so it is matched on the line with one put in
-        # front; the match then runs one character past what the line holds.
-        value = ATTRIBUTE_VALUE.match("=" + source + "\0")
-        if value and value.end() > 1:
-            fill(0, value.end() - 1)
-            pos = value.end() - 1
+        # character that is not white space, for the line can be indented. Read
+        # the value as it is read at an "=" below.
+        ws = LEADING_SPACE.match(source)
+        pos = ws.end()
+        rest = source[pos:]
+        value = ATTRIBUTE_VALUE.match("=" + rest)
+        if value:
+            fill(0, pos + value.end() - 1)
+            pos = pos + value.end() - 1
         else:
-            quote = LEADING_QUOTE.match(source)
-            close = source.find(quote.group("quote"), 1) if quote else -1
-            fill(0, len(source) if close < 0 else close + 1)
+            quote = LEADING_QUOTE.match(rest)
+            close = rest.find(quote.group("quote"), 1) if quote else -1
+            end = len(source) if close < 0 else pos + close + 1
+            fill(0, end)
             if close < 0:
                 return "".join(out), (True, name, quote.group("quote") if quote else "")
-            pos = close + 1
+            pos = end
     elif open_:
         # The last line ended inside a quoted value: it closes on this one.
         close = source.find(open_)
@@ -3139,6 +3143,12 @@ def selftest():
                        # a comparison, and an "=" in it.
                        ("<details>\nIf x < y, set z=1; then continue.\n</details>", [(2, 18)]),
                        ("<details>\nUse x < 2 and y=3; then stop.\n</details>", [(2, 18)]),
+                       # A value that follows a pending "=" can start on an indented line. The
+                       # value is read from the first character that is not white space.
+                       ("<details>\n<div title=\n  \"first\n  second; third\">\n</details>", []),
+                       ("<details>\n<div data-x=\n  a; b>Text; here.\n</details>", [(3, 12)]),
+                       ("<details>\n<div title=\n  \"a; b\">Text; here.\n</details>", [(3, 14)]),
+                       ("<details>\n<div title=\n\t\"a; b\">Text; here.\n</details>", [(3, 13)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
