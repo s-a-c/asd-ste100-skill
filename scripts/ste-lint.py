@@ -3135,6 +3135,10 @@ def selftest():
                        ("<details>\n<div title=\"a > b\" style=\"x; y\"> z; w\n</details>", [(2, 35)]),
                        # An "=" in prose, outside a tag, opens no value.
                        ("<details>\nx = y; z\n</details>", [(2, 6)]),
+                       # A "<" that opens no tag is prose, so what follows it is prose too:
+                       # a comparison, and an "=" in it.
+                       ("<details>\nIf x < y, set z=1; then continue.\n</details>", [(2, 18)]),
+                       ("<details>\nUse x < 2 and y=3; then stop.\n</details>", [(2, 18)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
@@ -3152,6 +3156,13 @@ def selftest():
                        ("x <![CDATA[ a> b; c ]]> d", [(1, 17)])):
         findings, _ = lint(text)
         assert [(f["line"], f["col"]) for f in findings if f["rule"] == "semicolon"] == cols, (text, findings)
+    # An attribute value hidden in an HTML block is hidden to the emphasis view too,
+    # as it is for an inline tag: a "*" in it splits no sentence there either.
+    words = " ".join(f"word{i}" for i in range(20))
+    for text, line in ((f'<details>\nSee <span title="*">x</span> file.* then the {words} words go on.\n</details>', 2),
+                       (f'See <span title="*">x</span> file.* then the {words} words go on.', 1)):
+        findings, _ = lint(text)
+        assert [f["line"] for f in findings if f["rule"] == "long-sentence"] == [line], (text, findings)
     findings, _ = lint("Press [stop](https://x.io); then wait. Use & ; here.")
     assert [f["col"] for f in findings if f["rule"] == "semicolon"] == [27, 46], findings
     # an indented code block is code, also in a quote and under a list item
