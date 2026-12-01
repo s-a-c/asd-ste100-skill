@@ -470,12 +470,14 @@ def _rest_of_open_tag(source, start, quote):
     return len(source), quote
 
 
-def _open_tag_value_start(source, start):
-    """Return the "=" of the first attribute value in SOURCE[START:] that is not
-    complete on the line, or len(SOURCE) when each is. The tag is open: it has
-    no ">" on the line that a quoted value does not hold."""
+def _open_tag_value_start(source, start, end=None):
+    """Return the "=" of the first attribute value in SOURCE[START:END] that is
+    not complete on the line, or END (len(SOURCE) when None) when each is. The
+    tag is open there: it has no ">" in that stretch that a quoted value does
+    not hold."""
     pos = start
-    while pos < len(source):
+    end = len(source) if end is None else end
+    while pos < end:
         if source[pos] == '=':
             value = ATTRIBUTE_VALUE.match(source, pos)
             if value is None:
@@ -2282,6 +2284,9 @@ def lint(text, filename="<stdin>"):
                         hidden.append((skip, rest))
                     skip = rest
                     carried_open = open_quote
+                    # The tag is still open when the line ended inside it: a quote is
+                    # open, or the rest ran to the end of the line with no ">".
+                    tag_open = bool(open_quote) or rest == len(segment)
                 else:
                     carried_open = None
                 # The items of what is left, masked as _mask_code_spans masks one:
@@ -2296,11 +2301,12 @@ def lint(text, filename="<stdin>"):
                 line = _mask_non_prose("".join(line), hidden)
                 if carried_open:
                     open_tag = (open_tag[0], carried_open)
-                elif open_tag is not None and _open_tag_value_start(segment, content_start) < len(segment):
-                    # The line continues an open tag and closes no quote, and ends
-                    # inside a value, at an "=" whose value is not complete on the
-                    # line. The search reads the line before its rest was filled.
-                    begin = _open_tag_value_start(segment, content_start)
+                elif not carried_open and open_tag is not None and tag_open:
+                    # The line continues an open tag, closes no quote, and ended
+                    # inside it. Does it end inside a value, at an "=" whose value is
+                    # not complete on the line? Only the rest of the tag is searched:
+                    # an "=" after a ">" that closed the tag is prose.
+                    begin = _open_tag_value_start(segment, content_start, skip)
                     _end, open_quote = _rest_of_open_tag(segment, begin, '')
                     open_tag = (open_tag[0], open_quote or NO_QUOTE)
                 elif open_tag is None and _html_item_wraps(content, line, hidden, skip):
@@ -2309,13 +2315,15 @@ def lint(text, filename="<stdin>"):
                     # goes on from the first one that is not complete on the line.
                     # The name is at the "<" of that tag: the first opener that no
                     # item the masking found already holds.
-                    name = None
-                    for opener in TAG_NAME.finditer(content, skip):
-                        if not any(a <= opener.start() < b for a, b, _hide in items):
-                            name = opener.group(1)
+                    name, opener = None, None
+                    for candidate in TAG_NAME.finditer(content, skip):
+                        if not any(a <= candidate.start() < b for a, b, _hide in items):
+                            name, opener = candidate.group(1).lower(), candidate
                             break
-                    begin = _open_tag_value_start(content, skip)
-                    if name is None or name not in FILTERED_TAGS:
+                    # The value is searched from the tag's name on, so an "=" in the
+                    # prose before the tag is not read as the tag's.
+                    begin = _open_tag_value_start(content, opener.end()) if opener else len(content)
+                    if opener is not None and name not in FILTERED_TAGS:
                         line = line[:begin] + "_" * (len(line) - begin)
                         hidden.append((begin, len(line)))
                         _end, open_quote = _rest_of_open_tag(content, begin, '')
@@ -3169,6 +3177,19 @@ def selftest():
                        ("<details>\n<div>\n<!-- <div title=\" -->\n\nText; here.\n</div>", [(5, 5)]),
                        # A new block that opens where a block quote ends carries nothing over.
                        ("> <div title=\"first\n<div>\nText; here.\n</div>", [(3, 5)]),
+                       # An "=" in the prose after a ">" that closed the tag is prose, and
+                       # so is an "=" in the prose before a tag that wraps. The search for
+                       # an incomplete value runs inside the tag only.
+                       ("<details>\n<div\n  title=\"a; b\">Text; here. x=1; y\n</details>", [(3, 20), (3, 31)]),
+                       ("<details>\nx = <b>1</b> and Text; here. <div\n  title=\"a; b\"> c; d\n</details>", [(2, 22), (3, 18)]),
+                       # The tagfilter is not case-sensitive, for a wrapped tag as inline.
+                       ("<details>\n<TITLE\n   style=\"x; y\"> z\n</details>", [(3, 12)]),
+                       # An item that starts inside an item already taken does not apply, as
+                       # in _mask_code_spans: a comment opener in a value opens no comment.
+                       ("<details>\n<div title=\"a <!-- b\"> c; d\n\nProse; here.\n</details>", [(2, 25), (4, 6)]),
+                       # A continuation line can hold a whole attribute and no ">": the tag
+                       # stays open until a ">" outside a quote closes it.
+                       ("<details>\n<div\n  class=\"a\" \n  title=\"x; y\"> z; w\n</details>", [(4, 18)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
