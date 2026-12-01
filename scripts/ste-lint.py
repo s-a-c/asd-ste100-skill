@@ -203,6 +203,65 @@ def _mask_inline_code(text):
     return INLINE_CODE.sub(lambda match: " " * len(match.group(0)), text)
 
 
+# The open-tag state a line of an HTML block hands to the next: (an open tag is
+# in progress, the quote an attribute value is inside, and GitHub escapes the tag
+# as text, so it shows its values). See _fill_attribute_values.
+OPEN_TAG_NONE = (False, '', False)
+
+
+def _fill_attribute_values(line, state):
+    """Return (LINE with its attribute values filled, the open-tag state at its end).
+
+    LINE is a line of an HTML block, with code spans and autolinks masked already.
+    STATE is (in_tag, quote, show) as an earlier line of the block left them:
+    IN_TAG is True while an open tag is in progress, QUOTE is the quote an
+    attribute value is inside, '"' or "'", and SHOW is True when GitHub escapes
+    the tag as text (tagfilter), so it shows the values. GitHub lets the white
+    space between the parts of a tag hold a line break, so an open tag goes on
+    after the end of its line, and shows none of its attribute values on any
+    line. A ">" outside a quote ends the tag.
+    """
+    out = list(line)
+    in_tag, quote, show = state
+    pos = 0
+    while pos < len(line):
+        ch = line[pos]
+        if quote:
+            if ch == quote:
+                quote = ''
+            elif in_tag and not show:
+                out[pos] = "_"
+            pos += 1
+            continue
+        if ch == '<':
+            name = re.match(r"</?([A-Za-z][A-Za-z0-9-]*)", line[pos:])
+            in_tag = True
+            show = bool(name and name.group(1).lower() in FILTERED_TAGS)
+        elif ch == '>' and in_tag:
+            in_tag, show = False, False
+        elif in_tag and ch == '=' and not show:
+            # an attribute value follows: quoted, or bare up to the next space
+            after = line[pos + 1:].lstrip(" \t")
+            if after[:1] in "\"'":
+                q = after[0]
+                close = after.find(q, 1)
+                stop = len(line) if close < 0 else len(line) - len(after) + close + 1
+                quote = '' if close >= 0 else q
+            else:
+                stop = len(line) - len(after) + len(after.split(None, 1)[0])
+            for i in range(pos, stop):
+                out[i] = "_"
+            # The value is closed, or it runs on past the end of the line. Resume
+            # at the first ">" of the rest of the value, if any, so the loop reads
+            # it as the end of the tag, and the text after it as text. Else resume
+            # right after the value, where that ">" can stand.
+            gt = line.find(">", pos + 1, stop) if not quote else -1
+            pos = stop if gt < 0 else gt
+            continue
+        pos += 1
+    return "".join(out), (in_tag, quote, show)
+
+
 def _list_item(rest, list_indent, in_paragraph):
     """Return the match of the list item that starts REST, or None (CommonMark 5.2).
 
@@ -1897,6 +1956,9 @@ def lint(text, filename="<stdin>"):
     fence = None
     html_block = None
     html_depth = 0
+    # an open tag that a line of the HTML block left unfinished (see
+    # _fill_attribute_values); it lives no longer than the block
+    open_tag = OPEN_TAG_NONE
     in_paragraph = False
     # content indent of the open list item, so its indented lines are not code
     list_indent = 0
@@ -2045,6 +2107,8 @@ def lint(text, filename="<stdin>"):
             in_html, html_block = _html_block_step(html_block, line_unquoted, continues)
             if in_html and not was_html:
                 html_depth = line_depth
+            if not in_html:
+                open_tag = OPEN_TAG_NONE  # the block ended: no open tag carries over
         if in_html:
             # An HTML block holds literal text until it ends, so no fence opens in it.
             is_fence = False
@@ -2208,12 +2272,10 @@ def lint(text, filename="<stdin>"):
                 # GitHub shows none of a tag's attribute values, in an HTML block as
                 # inline: the <summary style="a; b"> line of a generated table of contents
                 # holds CSS, not prose. A tag GitHub escapes as text (tagfilter) stays text.
-                # The ranges are filled here and not added to HIDDEN: an attribute value
-                # holds no emphasis marker GitHub would read, so the emphasis view is unchanged.
-                attribute_values = [value.span() for tag in INLINE_TAG.finditer(line)
-                                    if tag.group("name") and tag.group("name").lower() not in FILTERED_TAGS
-                                    for value in ATTRIBUTE_VALUE.finditer(line, tag.end("name"), tag.end())]
-                line = _fill(line, attribute_values)
+                # An open tag can go on after the end of its line, so the state is
+                # kept for the next line of the block. It is not in HIDDEN: an
+                # attribute value holds no emphasis marker GitHub would read.
+                line, open_tag = _fill_attribute_values(line, open_tag)
             elif is_table:
                 # a table cell holds its own spans and links
                 line = _mask_non_prose(_mask_code_spans(segment, 0, lambda run: False, hidden=hidden)[0],
@@ -3003,6 +3065,19 @@ def selftest():
                        ("<details>\n<b>bold</b> and prose; here\n\n- x\n\n</details>", [(2, 22)]),
                        # a tag GitHub escapes as text is text in an HTML block too
                        ("<details>\n<title style=\"x;y\"> z\n\n- x\n\n</details>", [(2, 16)]),
+                       # GitHub lets the white space between the parts of a tag hold a line
+                       # break, so an open tag can go on after the end of its line. Its
+                       # attribute values are not shown on either line.
+                       ("<details>\n  <summary style=\"font-size: 1.25em;\n              font-weight: bold;\">\n\n- [1. A](#1)\n\n</details>\n\nProse; here.", [(9, 6)]),
+                       ("<details>\n  <summary\n     style=\"font-size: 1.25em; font-weight: bold;\">\n\n- [1. A](#1)\n\n</details>\n\nProse; here.", [(9, 6)]),
+                       ("<details>\n  <summary style=\"font-size: 1.25em;\n    font-weight: bold;\">\n\n- [1. A](#1)\n\n</details>\n\nProse; here.", [(9, 6)]),
+                       # ... and the open tag lives no longer than the block: prose after it is prose,
+                       # in the next block too. A tagfilter tag shows its values on every line.
+                       ("<details>\n  <summary style=\"a;\n\nProse; here.", [(4, 6)]),
+                       ("<div>\n  <p style=\"a;\n</div>\n\nInterlude; here.\n\n<div>\nText; here.\n</div>", [(5, 10), (8, 5)]),
+                       ("<details>\n  <title style=\"x;\n    y\"> z\n\n- x\n\n</details>", [(2, 18)]),
+                       # ... also when the line break comes before its first value
+                       ("<details>\n  <title\n     style=\"x; y\"> z\n\n- x\n\n</details>", [(3, 14)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
