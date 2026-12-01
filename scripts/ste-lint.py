@@ -220,7 +220,7 @@ LEADING_QUOTE = re.compile(r"(?P<quote>[\"'])")
 LEADING_SPACE = re.compile(r"[ 	]*")
 
 
-def _fill_attribute_values(line, source, state):
+def _fill_attribute_values(line, source, state, start=0):
     """Return (LINE with its attribute values filled, the open-tag state at its end).
 
     LINE is a line of an HTML block, with code spans and autolinks masked already.
@@ -231,41 +231,48 @@ def _fill_attribute_values(line, source, state):
     tag is open, the name it was opened with, and the value still to be read. In
     an HTML block GitHub shows none of a tag's attribute values, on any line,
     but a tag it escapes as text (tagfilter) shows them as they are. A ">" that
-    no quoted value holds ends the tag.
+    no quoted value holds ends the tag. START is where the content of the line
+    begins, after its blockquote prefix, which the walk does not read: a ">"
+    of that prefix is no tag's ">". Return also the (start, end) of each value
+    filled. The emphasis view turns each marker in a range it is given into
+    "x", so it must have them: a "_" the fill writes over a "_" is no change,
+    and would else stay a marker.
     """
     out = list(line)
     inside, name, open_ = state
-    pos = 0
+    pos = start
+    filled = []  # the (start, end) of each value filled, for the emphasis view
 
     def fill(a, b):
-        if name is None or name.lower() not in FILTERED_TAGS:
+        if name is None or name.lower() not in FILTERED_TAGS and b > a:
             out[a:b] = "_" * (b - a)
+            filled.append((a, b))
 
     if open_ is VALUE_PENDING:
         # The last line ended at an "=": the value starts at this line's first
         # character that is not white space, for the line can be indented. Read
         # the value as it is read at an "=" below.
-        ws = LEADING_SPACE.match(source)
+        ws = LEADING_SPACE.match(source, start)
         pos = ws.end()
         rest = source[pos:]
         value = ATTRIBUTE_VALUE.match("=" + rest)
         if value:
-            fill(0, pos + value.end() - 1)
+            fill(start, pos + value.end() - 1)
             pos = pos + value.end() - 1
         else:
             quote = LEADING_QUOTE.match(rest)
             close = rest.find(quote.group("quote"), 1) if quote else -1
             end = len(source) if close < 0 else pos + close + 1
-            fill(0, end)
+            fill(start, end)
             if close < 0:
-                return "".join(out), (True, name, quote.group("quote") if quote else "")
+                return "".join(out), (True, name, quote.group("quote") if quote else ""), filled
             pos = end
     elif open_:
         # The last line ended inside a quoted value: it closes on this one.
-        close = source.find(open_)
-        fill(0, len(source) if close < 0 else close + 1)
+        close = source.find(open_, start)
+        fill(start, len(source) if close < 0 else close + 1)
         if close < 0:
-            return "".join(out), (True, name, open_)
+            return "".join(out), (True, name, open_), filled
         pos = close + 1
 
     while pos < len(source):
@@ -287,8 +294,8 @@ def _fill_attribute_values(line, source, state):
                 opened = OPEN_QUOTE.match(source, pos)
                 fill(pos, len(source))
                 rest = AFTER_EQUALS.match(source, pos).group()
-                nxt = opened.group("quote") if opened else (VALUE_PENDING if rest == "=" else "")
-                return "".join(out), (True, name, nxt)
+                nxt = opened.group("quote") if opened else (VALUE_PENDING if rest.rstrip(" \t") == "=" else "")
+                return "".join(out), (True, name, nxt), filled
             if ch == ">":
                 inside, name = False, None
             pos += 1
@@ -299,7 +306,7 @@ def _fill_attribute_values(line, source, state):
             pos = tag.end()
             continue
         pos += 1
-    return "".join(out), (inside, name, "")
+    return "".join(out), (inside, name, ""), filled
 
 
 def _list_item(rest, list_indent, in_paragraph):
@@ -2302,10 +2309,15 @@ def lint(text, filename="<stdin>"):
             flush()
         in_quote = is_quote
         after_boundary = not raw_line.strip()
+        # The blockquote prefix and list marker are markup. The offset of the content
+        # after the quote prefix is the same for each segment of the line, and the
+        # tag walk below must start there: a ">" of the prefix is no tag's ">".
+        quote_skip = quote.end() if quote and not is_table else 0
         for segment, source_column in segments:
             if is_table:
                 paragraph += 1  # a table cell is a paragraph of its own
             hidden = []  # the underscore fills and the autolinks, for the emphasis view
+            filled = []  # the attribute values _fill_attribute_values filled, if it ran
             if in_html:
                 # an HTML block has no Markdown links; backtick pairs stay blanked
                 line = _mask_non_prose(_mask_inline_code(segment), hidden)
@@ -2313,9 +2325,9 @@ def lint(text, filename="<stdin>"):
                 # inline: the <summary style="a; b"> line of a generated table of contents
                 # holds CSS, not prose. A tag GitHub escapes as text (tagfilter) stays text.
                 # An open tag can go on after the end of its line, so the state is
-                # kept for the next line of the block. It is not in HIDDEN: an
-                # attribute value holds no emphasis marker GitHub would read.
-                line, open_tag = _fill_attribute_values(line, segment, open_tag)
+                # kept for the next line of the block. The ranges go into HIDDEN, for
+                # the emphasis view: GitHub reads no marker in an attribute value.
+                line, open_tag, filled = _fill_attribute_values(line, segment, open_tag, quote_skip)
             elif is_table:
                 # a table cell holds its own spans and links
                 line = _mask_non_prose(_mask_code_spans(segment, 0, lambda run: False, hidden=hidden)[0],
@@ -2341,6 +2353,7 @@ def lint(text, filename="<stdin>"):
             if marker:
                 skip += marker.end()
             known = len(hidden)
+            hidden.extend(filled)  # after KNOWN: these are in LINE already
             if in_html or is_table:
                 _gfm_autolinks(segment, line, skip, 0, hidden)
             else:
@@ -3149,6 +3162,12 @@ def selftest():
                        ("<details>\n<div data-x=\n  a; b>Text; here.\n</details>", [(3, 12)]),
                        ("<details>\n<div title=\n  \"a; b\">Text; here.\n</details>", [(3, 14)]),
                        ("<details>\n<div title=\n\t\"a; b\">Text; here.\n</details>", [(3, 13)]),
+                       # "=" and then white space to the end of the line: the value is on the next line
+                       ("<details>\n<div title= \n\"a; b\">Text; here.\n</details>", [(3, 12)]),
+                       # An HTML block can sit in a block quote. The walk starts after the quote
+                       # prefix: its ">" is no tag's ">".
+                       ("> <details>\n> <div title=\n>   \"a; b\">Text; here.\n> </details>", [(3, 16)]),
+                       ("> <details>\n> <div\n>   title=\"a; b\">Text; here.\n> </details>", [(3, 22)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
@@ -3169,8 +3188,12 @@ def selftest():
     # An attribute value hidden in an HTML block is hidden to the emphasis view too,
     # as it is for an inline tag: a "*" in it splits no sentence there either.
     words = " ".join(f"word{i}" for i in range(20))
+    # ... also for a "_" in the value: the fill writes "_" over it, which is no change,
+    # so the range must reach the emphasis view, or it stays a marker in the block alone.
     for text, line in ((f'<details>\nSee <span title="*">x</span> file.* then the {words} words go on.\n</details>', 2),
-                       (f'See <span title="*">x</span> file.* then the {words} words go on.', 1)):
+                       (f'See <span title="*">x</span> file.* then the {words} words go on.', 1),
+                       (f'<details>\nSee <span title="_a">x</span> file._ then the {words} words go on.\n</details>', 2),
+                       (f'See <span title="_a">x</span> file._ then the {words} words go on.', 1)):
         findings, _ = lint(text)
         assert [f["line"] for f in findings if f["rule"] == "long-sentence"] == [line], (text, findings)
     findings, _ = lint("Press [stop](https://x.io); then wait. Use & ; here.")
