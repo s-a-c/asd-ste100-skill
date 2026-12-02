@@ -446,15 +446,18 @@ TAG_NAME = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)")
 
 
 def _rest_of_open_tag(source, start, quote):
-    """Return (end of the open tag in SOURCE, the quote still open at the end of the line).
+    """Return (end of the open tag in SOURCE, the quote still open at the end of
+    the line, whether the tag is closed).
 
     START is where the rest of an open tag begins in SOURCE: on a line that
     continues the tag, the start of its content; on the line that opens the tag
     and does not end it, the "=" whose attribute value is not complete. The rest
-    runs to the first ">" that no quoted attribute value holds. QUOTE is the
-    quote such a value is inside, '"' or "'". GitHub lets the white space between
-    the parts of a tag hold a line break, so the tag can end on a later line:
-    END is then len(SOURCE), and QUOTE is the quote to carry on.
+    runs to the first ">" that no quoted attribute value holds: END is just
+    after it, and CLOSED is True. QUOTE is the quote such a value is inside,
+    '"' or "'". GitHub lets the white space between the parts of a tag hold a
+    line break, so the tag can end on a later line: END is then len(SOURCE),
+    CLOSED is False, and QUOTE is the quote to carry on. END alone does not
+    tell a tag that closed at the end of its line from one that is open still.
     """
     pos = start
     while pos < len(source):
@@ -463,11 +466,11 @@ def _rest_of_open_tag(source, start, quote):
             if ch == quote:
                 quote = ''
         elif ch == '>':
-            return pos + 1, quote
+            return pos + 1, quote, True
         elif ch == '"' or ch == "'":
             quote = ch
         pos += 1
-    return len(source), quote
+    return len(source), quote, False
 
 
 def _open_tag_value_start(source, start, end=None):
@@ -2277,21 +2280,29 @@ def lint(text, filename="<stdin>"):
                     # The line continues an open tag. From the start of the content
                     # to the tag's ">" is the rest of it. GitHub escapes some tags as
                     # text (tagfilter): the rest of such a tag stays visible.
-                    rest, open_quote = _rest_of_open_tag(segment, skip,
-                                                        '' if open_tag[1] is NO_QUOTE else open_tag[1])
+                    rest, open_quote, closed = _rest_of_open_tag(segment, skip,
+                                                                 '' if open_tag[1] is NO_QUOTE else open_tag[1])
                     if open_tag[0] not in FILTERED_TAGS:
                         content = segment[:skip] + "_" * (rest - skip) + segment[rest:]
                         hidden.append((skip, rest))
                     skip = rest
                     carried_open = open_quote
                     # The tag is still open when the line ended inside it: a quote is
-                    # open, or the rest ran to the end of the line with no ">".
-                    tag_open = bool(open_quote) or rest == len(segment)
+                    # open, or no ">" outside a quote closed it. One that ends the
+                    # line closed it, though the rest then runs to the line's end.
+                    tag_open = bool(open_quote) or not closed
                 else:
                     carried_open = None
+                    tag_open = False
                 # The items of what is left, masked as _mask_code_spans masks one:
-                # each whole item is hidden, and each attribute value is filled.
-                items = _inline_html_atoms(content[skip:])
+                # each whole item is hidden, and each attribute value is filled. An
+                # item that starts inside an item already taken is text there, and
+                # is text here: a tag opener inside a comment opens no tag.
+                items, done = [], 0
+                for a, b, hide in _inline_html_atoms(content[skip:]):
+                    if a >= done:
+                        items.append((a, b, hide))
+                        done = b
                 line = list(_mask_inline_code(content))
                 hidden.extend((a + skip, b + skip) for a, b, _hide in items)
                 for a, b, hide in items:
@@ -2301,15 +2312,15 @@ def lint(text, filename="<stdin>"):
                 line = _mask_non_prose("".join(line), hidden)
                 if carried_open:
                     open_tag = (open_tag[0], carried_open)
-                elif not carried_open and open_tag is not None and tag_open:
+                elif open_tag is not None and tag_open:
                     # The line continues an open tag, closes no quote, and ended
                     # inside it. Does it end inside a value, at an "=" whose value is
                     # not complete on the line? Only the rest of the tag is searched:
                     # an "=" after a ">" that closed the tag is prose.
                     begin = _open_tag_value_start(segment, content_start, skip)
-                    _end, open_quote = _rest_of_open_tag(segment, begin, '')
+                    _end, open_quote, _closed = _rest_of_open_tag(segment, begin, '')
                     open_tag = (open_tag[0], open_quote or NO_QUOTE)
-                elif open_tag is None and _html_item_wraps(content, line, hidden, skip):
+                elif not tag_open and _html_item_wraps(content, line, hidden, skip):
                     # The line opens a tag and does not end it. GitHub lets the white
                     # space between the parts of a tag hold a line break, so its value
                     # goes on from the first one that is not complete on the line.
@@ -2324,9 +2335,19 @@ def lint(text, filename="<stdin>"):
                     # prose before the tag is not read as the tag's.
                     begin = _open_tag_value_start(content, opener.end()) if opener else len(content)
                     if opener is not None and name not in FILTERED_TAGS:
-                        line = line[:begin] + "_" * (len(line) - begin)
-                        hidden.append((begin, len(line)))
-                        _end, open_quote = _rest_of_open_tag(content, begin, '')
+                        # Each value of the tag is filled: the ones complete on the
+                        # line, as _inline_html_atoms fills them in a tag that ends
+                        # here (it reads no tag while the ">" is out), and then the
+                        # one that goes on after the end of the line.
+                        values = list(line)
+                        for value in ATTRIBUTE_VALUE.finditer(content, opener.end()):
+                            left, right = value.span()
+                            values[left:right] = [c if c.isspace() else "_" for c in content[left:right]]
+                        line = "".join(values)
+                        if begin < len(line):
+                            line = line[:begin] + "_" * (len(line) - begin)
+                            hidden.append((begin, len(line)))
+                        _end, open_quote, _closed = _rest_of_open_tag(content, begin, '')
                         open_tag = (name, open_quote or NO_QUOTE)
                 else:
                     open_tag = None
@@ -3185,11 +3206,23 @@ def selftest():
                        # The tagfilter is not case-sensitive, for a wrapped tag as inline.
                        ("<details>\n<TITLE\n   style=\"x; y\"> z\n</details>", [(3, 12)]),
                        # An item that starts inside an item already taken does not apply, as
-                       # in _mask_code_spans: a comment opener in a value opens no comment.
+                       # in _mask_code_spans: a comment opener in a value opens no comment,
+                       # and a tag opener inside a comment opens no tag. The second is the
+                       # inline case further down, in a block.
                        ("<details>\n<div title=\"a <!-- b\"> c; d\n\nProse; here.\n</details>", [(2, 25), (4, 6)]),
+                       ("<details>\nx <!-- <a b=\" --> c; <d e=\"> f\n</details>", [(2, 20)]),
                        # A continuation line can hold a whole attribute and no ">": the tag
                        # stays open until a ">" outside a quote closes it.
                        ("<details>\n<div\n  class=\"a\" \n  title=\"x; y\"> z; w\n</details>", [(4, 18)]),
+                       # ... also when the only attribute before it is a bare word. A ">"
+                       # that ends the line closed the tag: the next line is prose, or
+                       # opens the next tag, also on the line where the first one closed.
+                       ("<details>\n<div\n  class\n  title=\"a; b\">\nProse; here.\n</details>", [(5, 6)]),
+                       ("<details>\n<div\n  title=\"a;\"> <span\n  title=\"b; c\">Text; here.\n</details>", [(4, 20)]),
+                       # A value complete on the line that opens the tag is filled too: the
+                       # tag has no ">" there, so _inline_html_atoms reads no tag yet.
+                       ("<details>\n<div title=\"a; b\"\n>Prose; here.\n</details>", [(3, 7)]),
+                       ("<details>\nx = 1; y <div title=\"a; b\"\n>Text; here.\n</details>", [(2, 6), (3, 6)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
