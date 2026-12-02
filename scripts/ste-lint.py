@@ -198,9 +198,86 @@ def _count_words(text):
     return sum(1 for token in text.split() if WORD_CHAR.search(token))
 
 
+def _inline_html_atoms(line):
+    """Return the autolinks and inline HTML items of LINE, in order.
+
+    An item is (start, end, the parts of it that GitHub does not show): an
+    autolink, a tag with its attribute values, a comment, a processing
+    instruction, a declaration, a CDATA section. GitHub shows no attribute value
+    of a tag. A bare word stays, as in the placeholder "<one of the two>". A
+    "<" after a backslash starts none. _mask_code_spans and the HTML block
+    branch of lint() both read the line's items from here, so one grammar
+    serves an inline tag and a tag in a block.
+    """
+    atoms = [(m.start(), m.end(), ()) for pattern in (AUTOLINK, EMAIL_AUTOLINK) for m in pattern.finditer(line)]
+    for m in INLINE_TAG.finditer(line):
+        hide = ()
+        if m.group("name") and m.group("name").lower() not in FILTERED_TAGS:
+            hide = [value.span() for value in ATTRIBUTE_VALUE.finditer(line, m.end("name"), m.end())]
+        atoms.append((m.start(), m.end(), hide))
+    atoms += _inline_html_other(line)
+    atoms.sort(key=lambda atom: atom[:2])
+    return [atom for atom in atoms if not _escaped(line, atom[0])]
+
+
 def _mask_inline_code(text):
     """Blank code spans with equal-length spaces so columns stay true."""
     return INLINE_CODE.sub(lambda match: " " * len(match.group(0)), text)
+
+
+def _mask_block_items(source, start):
+    """Return (a masked copy of SOURCE, the items of SOURCE from START on).
+
+    A line of an HTML block has no Markdown links, so this is _mask_code_spans
+    without them, and it reads the line as that does, in the order of the line.
+    The items that start before a backtick run are taken first, so a backtick
+    inside one is text and opens no code span: '<span title="`"> <span title="`
+    a; b">' holds two tags and no code. An item that starts inside an item
+    already taken is text, and one that starts inside a code span is passed
+    over. The code spans are blanked with spaces, so the copy has the length
+    of SOURCE. A span closes on the line or does not open: each line of a
+    block is read on its own. The backticks are read from START on. What
+    comes before it is a quote prefix, the rest of a tag or the end of a
+    comment, and a backtick in it pairs with nothing in the prose after.
+    """
+    atoms = [(a + start, b + start, [(left + start, right + start) for left, right in hide])
+             for a, b, hide in _inline_html_atoms(source[start:])]
+    masked, items = list(source), []
+    runs = list(BACKTICK_RUN.finditer(source, start))
+    last = {len(run.group()): i for i, run in enumerate(runs)}  # last run of each length
+    done = 0  # the end of the last item taken and of the last code span closed
+    a = 0  # the items ATOMS[A:] are not decided yet
+    opener = None  # (where the open code span starts, the length of its run)
+
+    def take(limit):
+        # Take the items that start before LIMIT.
+        nonlocal a, done
+        while a < len(atoms) and atoms[a][0] < limit:
+            begin, end, hide = atoms[a]
+            a += 1
+            if begin >= done:
+                items.append((begin, end, hide))
+                done = end
+
+    for i, run in enumerate(runs):
+        if opener is not None:
+            if len(run.group()) == opener[1]:
+                masked[opener[0]:run.end()] = " " * (run.end() - opener[0])
+                done, opener = run.end(), None
+            continue
+        take(run.start())
+        if run.start() < done:
+            continue  # a backtick inside an item taken is text
+        first, n = run.start(), len(run.group())
+        if _escaped(source, first):
+            first, n = first + 1, n - 1  # an escaped backtick is text
+        if n and last.get(n, -1) > i:
+            opener = (first, n)
+    if opener is not None:
+        masked[opener[0]:] = " " * (len(masked) - opener[0])
+    else:
+        take(len(source))
+    return "".join(masked), items
 
 
 def _list_item(rest, list_indent, in_paragraph):
@@ -292,19 +369,7 @@ def _mask_code_spans(line, open_run, closes_later, lines=(), next_index=0, depth
     runs = list(BACKTICK_RUN.finditer(line))
     last = {len(run.group()): i for i, run in enumerate(runs)}  # last run of each length
     opens = [m.end() for m in LINK_OPEN.finditer(line) if not _escaped(line, m.start())]
-    # Autolinks and inline HTML tags: a code span or a link in one is text.
-    # An item is (start, end, the parts of it that GitHub does not show).
-    atoms = [(m.start(), m.end(), ()) for pattern in (AUTOLINK, EMAIL_AUTOLINK) for m in pattern.finditer(line)]
-    for m in INLINE_TAG.finditer(line):
-        # GitHub shows no attribute value. A bare word stays, as in the
-        # placeholder "<one of the two>".
-        hide = ()
-        if m.group("name") and m.group("name").lower() not in FILTERED_TAGS:
-            hide = [value.span() for value in ATTRIBUTE_VALUE.finditer(line, m.end("name"), m.end())]
-        atoms.append((m.start(), m.end(), hide))
-    atoms += _inline_html_other(line)
-    atoms.sort(key=lambda atom: atom[:2])
-    atoms = [atom for atom in atoms if not _escaped(line, atom[0])]
+    atoms = _inline_html_atoms(line)
     marks = [m.start() for m in BRACKET.finditer(line) if not _escaped(line, m.start())]
     if brackets is None:
         brackets = [[], 0]
@@ -431,14 +496,91 @@ def _inline_html_other(line):
     return found
 
 
+NO_QUOTE = object()  # an open tag between its attributes: no value is being read
+AT_EQUALS = object()  # an open tag whose line ended at an "=": the next line brings its value
+TAG_NAME = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)")
+
+
+def _rest_of_open_tag(source, start, state):
+    """Return (end of the open tag in SOURCE, its state at the end of the line,
+    whether the tag is closed).
+
+    START is where the rest of an open tag begins in SOURCE: on a line that
+    continues the tag, the start of its content; on the line that opens the tag
+    and does not end it, the "=" whose attribute value is not complete. STATE is
+    what the line before left: NO_QUOTE between the tag's attributes, AT_EQUALS
+    after an "=" whose value the next line brings, or '"' or "'" inside a quoted
+    value. The rest runs to the first ">" that no quoted value holds: END is
+    just after it, and CLOSED is True. A quoted value begins only where a value
+    starts, after an "=": a quote anywhere else in a tag is an ordinary
+    character, as the apostrophe is in data=don't.
+    GitHub lets the white space between the parts of a tag hold a line break, so
+    the tag can end on a later line: END is then len(SOURCE), CLOSED is False,
+    and STATE is the state to carry on. END alone does not tell a tag that
+    closed at the end of its line from one that is open still.
+    """
+    quote, pos = '', start
+    if state is AT_EQUALS:
+        while pos < len(source) and source[pos] in " \t":
+            pos += 1
+        if pos == len(source):
+            return len(source), AT_EQUALS, False  # white space only: the value is still to come
+        if source[pos] in "\"'":
+            quote, pos = source[pos], pos + 1
+    elif state is not None and state is not NO_QUOTE:
+        quote = state
+    while pos < len(source):
+        ch = source[pos]
+        if quote:
+            if ch == quote:
+                quote = ''
+        elif ch == '>':
+            return pos + 1, NO_QUOTE, True
+        elif ch == '=':
+            after = source[pos + 1:].lstrip(" \t")
+            if not after:
+                return len(source), AT_EQUALS, False
+            if after[0] in "\"'":
+                quote, pos = after[0], len(source) - len(after) + 1
+                continue
+        pos += 1
+    return len(source), quote or NO_QUOTE, False
+
+
+def _open_tag_value_start(source, start, end=None):
+    """Return the "=" of the first attribute value in SOURCE[START:END] that is
+    not complete on the line, or END (len(SOURCE) when None) when each is. The
+    tag is open there: it has no ">" in that stretch that a quoted value does
+    not hold."""
+    pos = start
+    end = len(source) if end is None else end
+    while pos < end:
+        if source[pos] == '=':
+            value = ATTRIBUTE_VALUE.match(source, pos)
+            if value is None:
+                return pos
+            pos = value.end()
+            continue
+        pos += 1
+    return len(source)
+
+
 def _html_item_wraps(source, masked, hidden, start):
-    """True when an inline HTML item can start in SOURCE and end on a later line.
+    """True when an inline HTML item can start in SOURCE and end on a later line."""
+    return _wrapping_item_start(source, masked, hidden, start) is not None
+
+
+def _wrapping_item_start(source, masked, hidden, start):
+    """Return where in SOURCE the first inline HTML item that can end on a
+    later line starts, at or after START, or None when none does.
 
     MASKED is SOURCE masked, at the same length. HIDDEN holds the (start, end)
     of the items that end in SOURCE. An open tag can go on after the end of
     the line, also a comment, a processing instruction, a declaration or a
     CDATA section without its closer in SOURCE. A "<" in a code span, in a hidden
-    range, after a backslash or before START starts no item.
+    range, after a backslash or before START starts no item. A tag is read from
+    the position returned, never by a second search: the two would disagree
+    on a "<" that one of them skips.
     """
     items = sorted(hidden)
     item = 0
@@ -450,12 +592,12 @@ def _html_item_wraps(source, masked, hidden, start):
         if (item < len(items) and items[item][0] <= pos) or masked[pos] != "<" or _escaped(source, pos):
             continue
         if WRAPPED_TAG.match(source, pos):
-            return True
+            return pos
         for opener, closer in INLINE_HTML_OTHER:
             other = opener.match(source, pos)
             if other and last[closer] < other.end():
-                return True
-    return False
+                return pos
+    return None
 
 
 def _escaped(line, pos):
@@ -1067,6 +1209,24 @@ def _strip_quotes(line, depth=None):
             break
         levels, pos = levels + 1, level.end()
     return levels, line[pos:]
+
+
+def _quote_prefix_end(line, depth):
+    """Return where in LINE, as written, the block quote prefix of DEPTH levels
+    ends.
+
+    The levels are read as the rest of the linter reads them, on the line with
+    its tabs expanded to four. That place is then found again in the line as
+    written, so the columns of what follows stay true. A tab between two ">"
+    is white space there, and stops QUOTE_LEVEL here.
+    """
+    expanded = line.expandtabs(4)
+    target = len(expanded) - len(_strip_quotes(expanded, depth)[1])
+    pos = column = 0
+    while pos < len(line) and column < target:
+        column += 4 - column % 4 if line[pos] == "\t" else 1
+        pos += 1
+    return pos
 
 
 def _indent_width(text):
@@ -1896,7 +2056,14 @@ def lint(text, filename="<stdin>"):
     words_total = 0
     fence = None
     html_block = None
-    html_depth = 0
+    # An open tag a line of the HTML block did not end: (its name, the quote its
+    # attribute value is inside or NO_QUOTE). None while no tag is open. The name
+    # decides whether GitHub escapes the tag as text (tagfilter), so shows its values.
+    open_tag = None
+    # The closer of a comment, a processing instruction, a declaration or a CDATA
+    # section that a line of the HTML block began and did not end. None while the
+    # block is in none. No tag opens before that closer.
+    open_comment = None
     in_paragraph = False
     # content indent of the open list item, so its indented lines are not code
     list_indent = 0
@@ -2045,6 +2212,9 @@ def lint(text, filename="<stdin>"):
             in_html, html_block = _html_block_step(html_block, line_unquoted, continues)
             if in_html and not was_html:
                 html_depth = line_depth
+            if not in_html or not was_html:
+                open_tag = None  # no block, or a new one: no open tag carries over
+                open_comment = None
         if in_html:
             # An HTML block holds literal text until it ends, so no fence opens in it.
             is_fence = False
@@ -2203,8 +2373,94 @@ def lint(text, filename="<stdin>"):
                 paragraph += 1  # a table cell is a paragraph of its own
             hidden = []  # the underscore fills and the autolinks, for the emphasis view
             if in_html:
-                # an HTML block has no Markdown links; backtick pairs stay blanked
-                line = _mask_non_prose(_mask_inline_code(segment), hidden)
+                # An HTML block has no Markdown links, and its backtick pairs stay
+                # blanked. Its tags, autolinks and comments are inline HTML to
+                # GitHub, which shows none of an attribute value: they are masked
+                # as the inline path masks them. The block sits in html_depth quote
+                # levels, and a ">" beyond them is the block's own text. The prefix
+                # is measured as the block's own reading measures it, tab or no tab.
+                skip = _quote_prefix_end(segment, html_depth)
+                content = segment
+                if open_comment is not None:
+                    # The block is in a comment, a processing instruction, a
+                    # declaration or a CDATA section that an earlier line began.
+                    # It ends on this line at the earliest. Nothing before its
+                    # closer opens a tag: the tag would outlive it, and hide the
+                    # prose after it. The text in it stays as it was read before.
+                    end = content.find(open_comment, skip)
+                    skip = len(content) if end < 0 else end + len(open_comment)
+                    open_comment = None if end >= 0 else open_comment
+                if open_tag is not None:
+                    # The line continues an open tag. From the start of the content
+                    # to the tag's ">" is the rest of it. GitHub escapes some tags as
+                    # text (tagfilter): the rest of such a tag stays visible. The tag
+                    # is still open when no ">" outside a value closed it on the line.
+                    rest, end_state, closed = _rest_of_open_tag(segment, skip, open_tag[1])
+                    if open_tag[0] not in FILTERED_TAGS:
+                        content = segment[:skip] + "_" * (rest - skip) + segment[rest:]
+                        hidden.append((skip, rest))
+                    skip = rest
+                    tag_open = not closed
+                else:
+                    tag_open = False
+                # The items of what is left, with the line's code spans, read as
+                # _mask_code_spans reads a line and in its order: each whole item
+                # is hidden, and each attribute value is filled.
+                line, items = _mask_block_items(content, skip)
+                line = list(line)
+                hidden.extend((a, b) for a, b, _hide in items)
+                for a, b, hide in items:
+                    for left, right in hide:
+                        line[left:right] = [c if c.isspace() else "_" for c in content[left:right]]
+                hidden.sort()
+                line = _mask_non_prose("".join(line), hidden)
+                if open_tag is not None and tag_open:
+                    # The line continues an open tag and ended inside it. What it
+                    # ended in is carried, and nothing is read a second time: a
+                    # quoted value, an "=" whose value the next line brings, or the
+                    # space between two attributes. A value read again from no
+                    # state would find a quote the first reading closed.
+                    open_tag = (open_tag[0], end_state)
+                elif not tag_open and (wrap := _wrapping_item_start(content, line, hidden, skip)) is not None:
+                    # The line opens an item and does not end it. GitHub lets the white
+                    # space between the parts of a tag hold a line break, so its value
+                    # goes on from the first one that is not complete on the line.
+                    # The tag is the item that check found, at the "<" it stopped at.
+                    # A "<" in a code span, in a hidden range or after a backslash
+                    # starts no tag there, and none is searched for here.
+                    opener = TAG_NAME.match(content, wrap)
+                    name = opener.group(1).lower() if opener else None
+                    # The value is searched from the tag's name on, so an "=" in the
+                    # prose before the tag is not read as the tag's.
+                    begin = _open_tag_value_start(content, opener.end()) if opener else len(content)
+                    if opener is not None and name not in FILTERED_TAGS:
+                        # Each value of the tag is filled: the ones complete on the
+                        # line, as _inline_html_atoms fills them in a tag that ends
+                        # here (it reads no tag while the ">" is out), and then the
+                        # one that goes on after the end of the line.
+                        values = list(line)
+                        for value in ATTRIBUTE_VALUE.finditer(content, opener.end()):
+                            left, right = value.span()
+                            values[left:right] = [c if c.isspace() else "_" for c in content[left:right]]
+                        line = "".join(values)
+                        if begin < len(line):
+                            line = line[:begin] + "_" * (len(line) - begin)
+                        # The whole tag on the line is hidden from the emphasis view, as an
+                        # item is: a "_" in it, written or filled, opens no emphasis run.
+                        hidden.append((wrap, len(line)))
+                        _end, end_state, _closed = _rest_of_open_tag(content, begin, NO_QUOTE)
+                        open_tag = (name, end_state)
+                    else:
+                        open_tag = None  # no tag, or one GitHub shows as text
+                        if opener is None:
+                            # The item is a comment, a processing instruction, a
+                            # declaration or a CDATA section that runs on past the
+                            # end of the line. Its closer is carried: a tag inside
+                            # it opens none that outlives it.
+                            open_comment = next(closer for starter, closer in INLINE_HTML_OTHER
+                                                if starter.match(content, wrap))
+                else:
+                    open_tag = None
             elif is_table:
                 # a table cell holds its own spans and links
                 line = _mask_non_prose(_mask_code_spans(segment, 0, lambda run: False, hidden=hidden)[0],
@@ -2985,6 +3241,190 @@ def selftest():
                        ("<b title='`'>`c; d`", []),
                        # GitHub shows no attribute of a tag
                        ("x <b a=\"`;`\">", []),
+                       # ... in an HTML block too, whose text GitHub shows. The
+                       # <summary style="..."> line of a generated table of contents
+                       # holds CSS, not prose. Only the attribute value is filled: the
+                       # text of a tag's line stays prose, as "<p>Text with a; semicolon</p>" shows.
+                       ("<details>\n  <summary style=\"font-size: 1.25em; font-weight: bold; margin: 0;\">\n\n- [1. A](#1)\n\n</details>\n\nProse; here.", [(8, 6)]),
+                       ("<details>\n<p>Text with a; semicolon</p>\n\n- x\n\n</details>", [(2, 15)]),
+                       ("<details>\n<b>bold</b> and prose; here\n\n- x\n\n</details>", [(2, 22)]),
+                       # a tag GitHub escapes as text is text in an HTML block too
+                       ("<details>\n<title style=\"x;y\"> z\n\n- x\n\n</details>", [(2, 16)]),
+                       # GitHub lets the white space between the parts of a tag hold a line
+                       # break, so an open tag can go on after the end of its line. Its
+                       # attribute values are not shown on either line.
+                       ("<details>\n  <summary style=\"font-size: 1.25em;\n              font-weight: bold;\">\n\n- [1. A](#1)\n\n</details>\n\nProse; here.", [(9, 6)]),
+                       ("<details>\n  <summary\n     style=\"font-size: 1.25em; font-weight: bold;\">\n\n- [1. A](#1)\n\n</details>\n\nProse; here.", [(9, 6)]),
+                       ("<details>\n  <summary style=\"font-size: 1.25em;\n    font-weight: bold;\">\n\n- [1. A](#1)\n\n</details>\n\nProse; here.", [(9, 6)]),
+                       # ... and the open tag lives no longer than the block: prose after it is prose,
+                       # in the next block too. A tagfilter tag shows its values on every line.
+                       ("<details>\n  <summary style=\"a;\n\nProse; here.", [(4, 6)]),
+                       ("<div>\n  <p style=\"a;\n</div>\n\nInterlude; here.\n\n<div>\nText; here.\n</div>", [(5, 10), (8, 5)]),
+                       ("<details>\n  <title style=\"x;\n    y\"> z\n\n- x\n\n</details>", [(2, 18)]),
+                       # ... also when the line break comes before its first value
+                       ("<details>\n  <title\n     style=\"x; y\"> z\n\n- x\n\n</details>", [(3, 14)]),
+                       # A backtick in an attribute value is an ordinary character in an HTML
+                       # block: it opens no code span. So the walk reads the line before its
+                       # code spans are masked, where the quotes of the value are intact.
+                       ("<details>\n<summary style=\"color:red;\" title=\"`\">text`</summary>\n</details>", []),
+                       ("<details>\n<span title=\"`\">x` prose; here \">\n</details>", [(2, 25)]),
+                       ("<details>\n<span style=\"a; b\"> `x; y` z; w\n</details>", [(2, 29)]),
+                       ("<details>\n<span title='`'>x` prose; here</span>\n</details>", [(2, 25)]),
+                       # ... and a value a backtick opens runs on past the end of its line
+                       ("<details>\n<span title=\"`\">\nx` prose; here \">\n</details>", [(3, 9)]),
+                       ("<details>\n<span title=\"`\nx` prose; here \">\n</details>", []),
+                       # The value can have its line break after the "=" too. The line then
+                       # ends at the "=", and the next line brings the value.
+                       ("<details>\n<div\n  style=\n  \"a; b\"> x\n</details>", []),
+                       ("<details>\n<div style=\n\"a; b\"> Text; here.\n</details>", [(3, 13)]),
+                       # A bare value stops at ">": the text after it is text.
+                       ("<details>\n<div data-x=a>Text; here.\n</details>", [(2, 19)]),
+                       # A ">" inside a closed quoted value does not end the tag.
+                       ("<details>\n<div title=\"a > b\" style=\"x; y\"> z; w\n</details>", [(2, 35)]),
+                       # An "=" in prose, outside a tag, opens no value.
+                       ("<details>\nx = y; z\n</details>", [(2, 6)]),
+                       # A "<" that opens no tag is prose, so what follows it is prose too:
+                       # a comparison, and an "=" in it.
+                       ("<details>\nIf x < y, set z=1; then continue.\n</details>", [(2, 18)]),
+                       ("<details>\nUse x < 2 and y=3; then stop.\n</details>", [(2, 18)]),
+                       # A value that follows a pending "=" can start on an indented line. The
+                       # value is read from the first character that is not white space.
+                       ("<details>\n<div title=\n  \"first\n  second; third\">\n</details>", []),
+                       ("<details>\n<div data-x=\n  a; b>Text; here.\n</details>", [(3, 12)]),
+                       ("<details>\n<div title=\n  \"a; b\">Text; here.\n</details>", [(3, 14)]),
+                       ("<details>\n<div title=\n\t\"a; b\">Text; here.\n</details>", [(3, 13)]),
+                       # "=" and then white space to the end of the line: the value is on the next line
+                       ("<details>\n<div title= \n\"a; b\">Text; here.\n</details>", [(3, 12)]),
+                       # An HTML block can sit in a block quote. The walk starts after the quote
+                       # prefix: its ">" is no tag's ">".
+                       ("> <details>\n> <div title=\n>   \"a; b\">Text; here.\n> </details>", [(3, 16)]),
+                       ("> <details>\n> <div\n>   title=\"a; b\">Text; here.\n> </details>", [(3, 22)]),
+                       # A ">" that starts the content of a line closes an open tag: it is the
+                       # block's own text when the block sits in no quote, and in a quote
+                       # it stands beyond the quote levels the block sits in.
+                       ("<details>\n<div\n>Text; here.\nx=foo; bar\n</details>", [(3, 6), (4, 6)]),
+                       ("> <details>\n> <div\n> >Text; here.\n> x=foo; bar\n> </details>", [(3, 8), (4, 8)]),
+                       # A tag-like text inside a comment is the comment's, and opens no tag.
+                       ("<details>\n<div>\n<!-- <div title=\" -->\n\nText; here.\n</div>", [(5, 5)]),
+                       # A new block that opens where a block quote ends carries nothing over.
+                       ("> <div title=\"first\n<div>\nText; here.\n</div>", [(3, 5)]),
+                       # An "=" in the prose after a ">" that closed the tag is prose, and
+                       # so is an "=" in the prose before a tag that wraps. The search for
+                       # an incomplete value runs inside the tag only.
+                       ("<details>\n<div\n  title=\"a; b\">Text; here. x=1; y\n</details>", [(3, 20), (3, 31)]),
+                       ("<details>\nx = <b>1</b> and Text; here. <div\n  title=\"a; b\"> c; d\n</details>", [(2, 22), (3, 18)]),
+                       # The tagfilter is not case-sensitive, for a wrapped tag as inline.
+                       ("<details>\n<TITLE\n   style=\"x; y\"> z\n</details>", [(3, 12)]),
+                       # A comment opener inside a value opens no comment, with its closer
+                       # on the line or without it, and a tag opener inside a comment opens
+                       # no tag. An item that starts inside an item already taken is text,
+                       # as in _mask_code_spans. The third is the inline case further down,
+                       # in a block.
+                       ("<details>\n<div title=\"a <!-- b\"> c; d\n\nProse; here.\n</details>", [(2, 25), (4, 6)]),
+                       ("<details>\n<span title=\"<!--\">Prose; here. <!-- -->\n</details>", [(2, 25)]),
+                       ("<details>\nx <!-- <a b=\" --> c; <d e=\"> f\n</details>", [(2, 20)]),
+                       # A continuation line can hold a whole attribute and no ">": the tag
+                       # stays open until a ">" outside a quote closes it.
+                       ("<details>\n<div\n  class=\"a\" \n  title=\"x; y\"> z; w\n</details>", [(4, 18)]),
+                       # ... also when the only attribute before it is a bare word. A ">"
+                       # that ends the line closed the tag: the next line is prose, or
+                       # opens the next tag, also on the line where the first one closed.
+                       ("<details>\n<div\n  class\n  title=\"a; b\">\nProse; here.\n</details>", [(5, 6)]),
+                       ("<details>\n<div\n  title=\"a;\"> <span\n  title=\"b; c\">Text; here.\n</details>", [(4, 20)]),
+                       # A value complete on the line that opens the tag is filled too: the
+                       # tag has no ">" there, so _inline_html_atoms reads no tag yet.
+                       ("<details>\n<div title=\"a; b\"\n>Prose; here.\n</details>", [(3, 7)]),
+                       ("<details>\nx = 1; y <div title=\"a; b\"\n>Text; here.\n</details>", [(2, 6), (3, 6)]),
+                       # The other lines the review of this gave, each as it was given.
+                       ("<details>\n<div title=\"a\nb\">Text x=\nProse; here.\n</details>", [(4, 6)]),
+                       ("<details>\n<div title=\"a;\nb\"> x =\nProse; here.\n</details>", [(4, 6)]),
+                       ("<details>\n<TITLE style=\"x;\ny; z\">Text; here.\n</details>", [(2, 16), (3, 2), (3, 11)]),
+                       ("<details>\n<TITLE\n style=\"a;b\">\n</details>", [(3, 10)]),
+                       ("<details>\nSet x = <b>value</b>; then <span\n title=\"hint\">continue.</span>\n</details>", [(2, 21)]),
+                       ("<details>\nx = 'visible; <span title=\"open\nvalue\">Text; here.\n</details>", [(2, 13), (3, 12)]),
+                       ("<details>\n<span\n class=\"note\"\n title=\"a; b\">Text\n</details>", []),
+                       # The seventh round gave the ">" that ends a line twice more, and
+                       # a tag-like opener in a code span before the wrapped tag. The
+                       # tag is read from the "<" that _wrapping_item_start stopped at,
+                       # never by a second search: the one skipped the code span, and
+                       # the other did not.
+                       ("<details>\n<div\n  class=\"a\">\nVisible; prose.\n</details>", [(4, 8)]),
+                       ("<details>\n<div\n title=\"a\">\nProse; here.\nMore; prose.\n</details>", [(4, 6), (5, 5)]),
+                       ("<details>\nUse `<span title=\"` visible; then <div title=\"b;\nc; d\">Prose; here.\n</details>", [(2, 28), (3, 12)]),
+                       # ... also after a backslash, and when the tag-like text carries
+                       # the name of a tag GitHub escapes: the real tag is the one read.
+                       ("<details>\nx \\<span title=\" y; z <div title=\"b;\nc; d\">Prose; here.\n</details>", [(2, 19), (3, 12)]),
+                       ("<details>\nUse `<div x=\"` y; <title style=\"b;\nc; d\">Prose; here.\n</details>", [(2, 17), (2, 34), (3, 2), (3, 12)]),
+                       # A line that closes a tag can hold a tag GitHub shows as text
+                       # next. Its values are prose, and the closed tag swallows nothing.
+                       ("<details>\n<div\n  title=\"a;\"> <title style=\"b;\nc; d\">Prose; here.\n</details>", [(3, 30), (4, 2), (4, 12)]),
+                       # The eighth round gave a complete tag before the unfinished one,
+                       # with an "=" in the prose between, and the line above again.
+                       # Both read the tag from where the check stopped.
+                       ("<details>\n<div\n title=\"a\"> <b>Text x=one; two. <span\n title=\"hint\">Next; here.\n</details>", [(3, 26), (4, 19)]),
+                       ("<details>\n<div\n title=\"a\"> <title style=\"b;\nc; d\">Prose; here.\n</details>", [(3, 28), (4, 2), (4, 12)]),
+                       # A continuation line that closes no quote carries none. Its
+                       # values are not read again for one: a quote inside a value the
+                       # line closed would open one then, and hide the prose after.
+                       ("<details>\n<div title='first\nx=\"y' class\nid=z>Text; here.\nProse; here.\n</details>", [(4, 10), (5, 6)]),
+                       ("<details>\n<div title=\"first\nx='y \"z\" w\" class\nid=z>Text; here.\nProse; here.\n</details>", [(4, 10), (5, 6)]),
+                       # ... with an "=" inside the value the line closed, either way round.
+                       ("<details>\n<div title=\"a\nb='c\" class\n id=\"d; e\">Prose; here.\n</details>", [(4, 17)]),
+                       ("<details>\n<div title='a\nb=\"c' class\n id='d; e'>Prose; here.\n</details>", [(4, 17)]),
+                       # An item that starts inside a code span is passed over, as in
+                       # _mask_code_spans. A tag-like opener in one hides no prose after it.
+                       ("<details>\nUse `<span title=\"`Text; here.\">\n</details>", [(2, 24)]),
+                       ("<details>\nUse `<span title=\"` visible; then <div title=\"b; c\">Prose; here.\n</details>", [(2, 28), (2, 58)]),
+                       # A comment, a processing instruction, a declaration or a CDATA
+                       # section that runs on past its line carries its closer. No tag
+                       # opens inside it: the tag would outlive it and hide the prose
+                       # after it. The text in it is read as it was before.
+                       ("<details>\n<!--\n<div title=\"\n-->\nText; here.\n</details>", [(5, 5)]),
+                       ("<details>\n<?xml\n<div title=\"\n?>\nText; here.\n</details>", [(5, 5)]),
+                       ("<details>\n<!--\n<div title=\"a;\n--> Text; here.\n</details>", [(3, 14), (4, 9)]),
+                       ("<details>\n<!-- x\n--> <div title=\"b;\nc; d\">Prose; here.\n</details>", [(4, 12)]),
+                       ("<details>\n<!--\n<div title=\"a;\n\nProse; here.", [(3, 14), (5, 6)]),
+                       # ... and lives no longer than the block, as an open tag does.
+                       ("<details>\n<!--\n\n<div title=\"a;\nb\">Text; here.\n</details>", [(5, 8)]),
+                       # A backtick inside an item already taken is text, as in
+                       # _mask_code_spans. It opens no code span, so the tag after
+                       # it is read. A code span after the two is code.
+                       ("<details>\n<span title=\"`\"> <span title=\"` a; b\">Text.</span></span>\n</details>", []),
+                       ("<details>\n<span title=\"`\"> <span title=\"` a; b\"> `x; y` z; w\n</details>", [(2, 48)]),
+                       ("<details>\n<span title=\"`\"> `x; y` z; w\n</details>", [(2, 26)]),
+                       ("<details>\na; `<b title=\"x;\">` c; <i title=\"y;\"> d;\n</details>", [(2, 2), (2, 22), (2, 40)]),
+                       # The generated line in a quote: the fill sits after the prefix,
+                       # whatever its width.
+                       ("> <details>\n>   <summary style=\"font-size: 1.25em; font-weight: bold;\">\n>\n> </details>\n\nProse; here.", [(6, 6)]),
+                       (">> <details>\n>>\t<summary style=\"font-size: 1.25em; font-weight: bold;\">\n>> </details>\n\nProse; here.", [(5, 6)]),
+                       # The backticks of a line are read from where its prose starts. A
+                       # backtick inside a comment carried from the line above pairs with
+                       # nothing after the comment's closer. Code after the closer is code.
+                       ("<details>\n<!--\n`` --> Prose; here. ``\n</details>", [(3, 13)]),
+                       ("<details>\n<!--\n` --> Prose; here. `\n</details>", [(3, 12)]),
+                       ("> <details>\n> <!--\n> `` --> Prose; here. ``\n> </details>", [(3, 15)]),
+                       ("<details>\n<!--\n--> See `x; y` z; w\n</details>", [(3, 17)]),
+                       # The quote prefix is measured on the line with its tabs expanded,
+                       # as the block's own reading measures it, and found again in the
+                       # line as written. A tab between two ">" does not stop it.
+                       (">\t> <details>\n>\t> <div\n>\t> title=\"<span title='\n>\t> \">Text; here.\n>\t> More; here.\n>\t> </details>", [(4, 11), (5, 9)]),
+                       (">\t><details>\n>\t><div title=\"a;\n>\t>b\">Text; here.\n>\t></details>", [(3, 11)]),
+                       (">\t> <details>\n>\t> <div\n>\t> >Text; here.\n>\t> x=foo; bar\n>\t> </details>", [(3, 10), (4, 10)]),
+                       # A quote opens a value only where one starts, after an "=". In an
+                       # unquoted value it is an ordinary character, and the ">" after it
+                       # closes the tag. An "=" at the end of a line is carried: the next
+                       # line brings the value, and a ">" inside it is not the tag's.
+                       ("<details>\n<div\n data=don't>Text; here.\nMore; prose.\n</details>", [(3, 17), (4, 5)]),
+                       ("<details>\n<div\n data=a\"b>Text; here.\nMore; prose.\n</details>", [(3, 15), (4, 5)]),
+                       ("<details>\n<div title=\n\"a > b; c\">Text; here.\n</details>", [(3, 16)]),
+                       ("<details>\n<div title=\n'a > b; c'>Text; here.\n</details>", [(3, 16)]),
+                       # ... also across lines of white space. A <pre> block stays open
+                       # over a blank line, and a line with no value on it keeps the
+                       # state until a line brings one.
+                       ("<pre>\n<span title=\n \n\"a > b; c\">Text</span>\n</pre>", []),
+                       ("<pre>\n<span title=\n\n\"a > b; c\">Text</span>\n</pre>", []),
+                       ("<pre>\n<span title=\n\t\n\"a > b; c\">Text</span>\n</pre>", []),
+                       ("<pre>\n<span title=\n\n \n\"a > b; c\">Text; here.</span>\n</pre>", [(5, 16)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
@@ -3002,6 +3442,27 @@ def selftest():
                        ("x <![CDATA[ a> b; c ]]> d", [(1, 17)])):
         findings, _ = lint(text)
         assert [(f["line"], f["col"]) for f in findings if f["rule"] == "semicolon"] == cols, (text, findings)
+    # An attribute value hidden in an HTML block is hidden to the long-sentence view
+    # too, as it is for an inline tag: a marker in it splits no sentence there. The
+    # block and the inline case give the same result, for a "*" in the value and
+    # for a "_", which the fill writes over unchanged and so must be hidden by range.
+    words = " ".join(f"word{i}" for i in range(20))
+    for text, line in ((f'<details>\nSee <span title="*">x</span> file.* then the {words} words go on.\n</details>', 2),
+                       (f'See <span title="*">x</span> file.* then the {words} words go on.', 1),
+                       (f'<details>\nSee <span title="_a">x</span> file._ then the {words} words go on.\n</details>', 2),
+                       (f'See <span title="_a">x</span> file._ then the {words} words go on.', 1)):
+        findings, _ = lint(text)
+        assert [f["line"] for f in findings if f["rule"] == "long-sentence"] == [line], (text, findings)
+    # ... and for a tag that wraps, with its values complete on its first line. The
+    # tag's range on the line is hidden too, so a "_" in one of them, written over
+    # unchanged, opens no run with a "_" in the prose before the tag.
+    lead = "A lead ends._) The " + " ".join(f"word{i}" for i in range(21)) + " end. "
+    for text in (f'<details>\n{lead}<span title="a_"\n>\n</details>',
+                 f'<details>\n{lead}<span title="ab"\n>\n</details>',
+                 f'<details>\n{lead}<span data-x="b_" title="a_"\n>\n</details>',
+                 f'<details>\n{lead}<span title="a_" class=\n>\n</details>'):
+        findings, _ = lint(text)
+        assert [f["line"] for f in findings if f["rule"] == "long-sentence"] == [2], (text, findings)
     findings, _ = lint("Press [stop](https://x.io); then wait. Use & ; here.")
     assert [f["col"] for f in findings if f["rule"] == "semicolon"] == [27, 46], findings
     # an indented code block is code, also in a quote and under a list item
