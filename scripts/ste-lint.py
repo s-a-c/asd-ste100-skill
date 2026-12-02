@@ -236,12 +236,14 @@ def _mask_block_items(source, start):
     already taken is text, and one that starts inside a code span is passed
     over. The code spans are blanked with spaces, so the copy has the length
     of SOURCE. A span closes on the line or does not open: each line of a
-    block is read on its own.
+    block is read on its own. The backticks are read from START on. What
+    comes before it is a quote prefix, the rest of a tag or the end of a
+    comment, and a backtick in it pairs with nothing in the prose after.
     """
     atoms = [(a + start, b + start, [(left + start, right + start) for left, right in hide])
              for a, b, hide in _inline_html_atoms(source[start:])]
     masked, items = list(source), []
-    runs = list(BACKTICK_RUN.finditer(source))
+    runs = list(BACKTICK_RUN.finditer(source, start))
     last = {len(run.group()): i for i, run in enumerate(runs)}  # last run of each length
     done = 0  # the end of the last item taken and of the last code span closed
     a = 0  # the items ATOMS[A:] are not decided yet
@@ -3363,6 +3365,13 @@ def selftest():
                        # whatever its width.
                        ("> <details>\n>   <summary style=\"font-size: 1.25em; font-weight: bold;\">\n>\n> </details>\n\nProse; here.", [(6, 6)]),
                        (">> <details>\n>>\t<summary style=\"font-size: 1.25em; font-weight: bold;\">\n>> </details>\n\nProse; here.", [(5, 6)]),
+                       # The backticks of a line are read from where its prose starts. A
+                       # backtick inside a comment carried from the line above pairs with
+                       # nothing after the comment's closer. Code after the closer is code.
+                       ("<details>\n<!--\n`` --> Prose; here. ``\n</details>", [(3, 13)]),
+                       ("<details>\n<!--\n` --> Prose; here. `\n</details>", [(3, 12)]),
+                       ("> <details>\n> <!--\n> `` --> Prose; here. ``\n> </details>", [(3, 15)]),
+                       ("<details>\n<!--\n--> See `x; y` z; w\n</details>", [(3, 17)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
