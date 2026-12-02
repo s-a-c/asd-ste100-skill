@@ -523,7 +523,9 @@ def _rest_of_open_tag(source, start, state):
     if state is AT_EQUALS:
         while pos < len(source) and source[pos] in " \t":
             pos += 1
-        if pos < len(source) and source[pos] in "\"'":
+        if pos == len(source):
+            return len(source), AT_EQUALS, False  # white space only: the value is still to come
+        if source[pos] in "\"'":
             quote, pos = source[pos], pos + 1
     elif state is not None and state is not NO_QUOTE:
         quote = state
@@ -3416,6 +3418,13 @@ def selftest():
                        ("<details>\n<div\n data=a\"b>Text; here.\nMore; prose.\n</details>", [(3, 15), (4, 5)]),
                        ("<details>\n<div title=\n\"a > b; c\">Text; here.\n</details>", [(3, 16)]),
                        ("<details>\n<div title=\n'a > b; c'>Text; here.\n</details>", [(3, 16)]),
+                       # ... also across lines of white space. A <pre> block stays open
+                       # over a blank line, and a line with no value on it keeps the
+                       # state until a line brings one.
+                       ("<pre>\n<span title=\n \n\"a > b; c\">Text</span>\n</pre>", []),
+                       ("<pre>\n<span title=\n\n\"a > b; c\">Text</span>\n</pre>", []),
+                       ("<pre>\n<span title=\n\t\n\"a > b; c\">Text</span>\n</pre>", []),
+                       ("<pre>\n<span title=\n\n \n\"a > b; c\">Text; here.</span>\n</pre>", [(5, 16)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
