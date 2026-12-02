@@ -225,6 +225,59 @@ def _mask_inline_code(text):
     return INLINE_CODE.sub(lambda match: " " * len(match.group(0)), text)
 
 
+def _mask_block_items(source, start):
+    """Return (a masked copy of SOURCE, the items of SOURCE from START on).
+
+    A line of an HTML block has no Markdown links, so this is _mask_code_spans
+    without them, and it reads the line as that does, in the order of the line.
+    The items that start before a backtick run are taken first, so a backtick
+    inside one is text and opens no code span: '<span title="`"> <span title="`
+    a; b">' holds two tags and no code. An item that starts inside an item
+    already taken is text, and one that starts inside a code span is passed
+    over. The code spans are blanked with spaces, so the copy has the length
+    of SOURCE. A span closes on the line or does not open: each line of a
+    block is read on its own.
+    """
+    atoms = [(a + start, b + start, [(left + start, right + start) for left, right in hide])
+             for a, b, hide in _inline_html_atoms(source[start:])]
+    masked, items = list(source), []
+    runs = list(BACKTICK_RUN.finditer(source))
+    last = {len(run.group()): i for i, run in enumerate(runs)}  # last run of each length
+    done = 0  # the end of the last item taken and of the last code span closed
+    a = 0  # the items ATOMS[A:] are not decided yet
+    opener = None  # (where the open code span starts, the length of its run)
+
+    def take(limit):
+        # Take the items that start before LIMIT.
+        nonlocal a, done
+        while a < len(atoms) and atoms[a][0] < limit:
+            begin, end, hide = atoms[a]
+            a += 1
+            if begin >= done:
+                items.append((begin, end, hide))
+                done = end
+
+    for i, run in enumerate(runs):
+        if opener is not None:
+            if len(run.group()) == opener[1]:
+                masked[opener[0]:run.end()] = " " * (run.end() - opener[0])
+                done, opener = run.end(), None
+            continue
+        take(run.start())
+        if run.start() < done:
+            continue  # a backtick inside an item taken is text
+        first, n = run.start(), len(run.group())
+        if _escaped(source, first):
+            first, n = first + 1, n - 1  # an escaped backtick is text
+        if n and last.get(n, -1) > i:
+            opener = (first, n)
+    if opener is not None:
+        masked[opener[0]:] = " " * (len(masked) - opener[0])
+    else:
+        take(len(source))
+    return "".join(masked), items
+
+
 def _list_item(rest, list_indent, in_paragraph):
     """Return the match of the list item that starts REST, or None (CommonMark 5.2).
 
@@ -2316,22 +2369,15 @@ def lint(text, filename="<stdin>"):
                 else:
                     carried_open = None
                     tag_open = False
-                # The items of what is left, masked as _mask_code_spans masks one:
-                # each whole item is hidden, and each attribute value is filled. An
-                # item that starts inside an item already taken is text there, and
-                # is text here: a tag opener inside a comment opens no tag. One
-                # that starts inside a code span is passed over there, and here:
-                # its "<" is blank in the masked line.
-                line = list(_mask_inline_code(content))
-                items, done = [], 0
-                for a, b, hide in _inline_html_atoms(content[skip:]):
-                    if a >= done and line[a + skip] == "<":
-                        items.append((a, b, hide))
-                        done = b
-                hidden.extend((a + skip, b + skip) for a, b, _hide in items)
+                # The items of what is left, with the line's code spans, read as
+                # _mask_code_spans reads a line and in its order: each whole item
+                # is hidden, and each attribute value is filled.
+                line, items = _mask_block_items(content, skip)
+                line = list(line)
+                hidden.extend((a, b) for a, b, _hide in items)
                 for a, b, hide in items:
                     for left, right in hide:
-                        line[left + skip:right + skip] = [c if c.isspace() else "_" for c in content[left + skip:right + skip]]
+                        line[left:right] = [c if c.isspace() else "_" for c in content[left:right]]
                 hidden.sort()
                 line = _mask_non_prose("".join(line), hidden)
                 if carried_open:
@@ -3306,6 +3352,17 @@ def selftest():
                        ("<details>\n<!--\n<div title=\"a;\n\nProse; here.", [(3, 14), (5, 6)]),
                        # ... and lives no longer than the block, as an open tag does.
                        ("<details>\n<!--\n\n<div title=\"a;\nb\">Text; here.\n</details>", [(5, 8)]),
+                       # A backtick inside an item already taken is text, as in
+                       # _mask_code_spans. It opens no code span, so the tag after
+                       # it is read. A code span after the two is code.
+                       ("<details>\n<span title=\"`\"> <span title=\"` a; b\">Text.</span></span>\n</details>", []),
+                       ("<details>\n<span title=\"`\"> <span title=\"` a; b\"> `x; y` z; w\n</details>", [(2, 48)]),
+                       ("<details>\n<span title=\"`\"> `x; y` z; w\n</details>", [(2, 26)]),
+                       ("<details>\na; `<b title=\"x;\">` c; <i title=\"y;\"> d;\n</details>", [(2, 2), (2, 22), (2, 40)]),
+                       # The generated line in a quote: the fill sits after the prefix,
+                       # whatever its width.
+                       ("> <details>\n>   <summary style=\"font-size: 1.25em; font-weight: bold;\">\n>\n> </details>\n\nProse; here.", [(6, 6)]),
+                       (">> <details>\n>>\t<summary style=\"font-size: 1.25em; font-weight: bold;\">\n>> </details>\n\nProse; here.", [(5, 6)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
