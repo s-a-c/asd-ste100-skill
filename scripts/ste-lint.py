@@ -492,13 +492,21 @@ def _open_tag_value_start(source, start, end=None):
 
 
 def _html_item_wraps(source, masked, hidden, start):
-    """True when an inline HTML item can start in SOURCE and end on a later line.
+    """True when an inline HTML item can start in SOURCE and end on a later line."""
+    return _wrapping_item_start(source, masked, hidden, start) is not None
+
+
+def _wrapping_item_start(source, masked, hidden, start):
+    """Return where in SOURCE the first inline HTML item that can end on a
+    later line starts, at or after START, or None when none does.
 
     MASKED is SOURCE masked, at the same length. HIDDEN holds the (start, end)
     of the items that end in SOURCE. An open tag can go on after the end of
     the line, also a comment, a processing instruction, a declaration or a
     CDATA section without its closer in SOURCE. A "<" in a code span, in a hidden
-    range, after a backslash or before START starts no item.
+    range, after a backslash or before START starts no item. A tag is read from
+    the position returned, never by a second search: the two would disagree
+    on a "<" that one of them skips.
     """
     items = sorted(hidden)
     item = 0
@@ -510,12 +518,12 @@ def _html_item_wraps(source, masked, hidden, start):
         if (item < len(items) and items[item][0] <= pos) or masked[pos] != "<" or _escaped(source, pos):
             continue
         if WRAPPED_TAG.match(source, pos):
-            return True
+            return pos
         for opener, closer in INLINE_HTML_OTHER:
             other = opener.match(source, pos)
             if other and last[closer] < other.end():
-                return True
-    return False
+                return pos
+    return None
 
 
 def _escaped(line, pos):
@@ -2320,17 +2328,15 @@ def lint(text, filename="<stdin>"):
                     begin = _open_tag_value_start(segment, content_start, skip)
                     _end, open_quote, _closed = _rest_of_open_tag(segment, begin, '')
                     open_tag = (open_tag[0], open_quote or NO_QUOTE)
-                elif not tag_open and _html_item_wraps(content, line, hidden, skip):
-                    # The line opens a tag and does not end it. GitHub lets the white
+                elif not tag_open and (wrap := _wrapping_item_start(content, line, hidden, skip)) is not None:
+                    # The line opens an item and does not end it. GitHub lets the white
                     # space between the parts of a tag hold a line break, so its value
                     # goes on from the first one that is not complete on the line.
-                    # The name is at the "<" of that tag: the first opener that no
-                    # item the masking found already holds.
-                    name, opener = None, None
-                    for candidate in TAG_NAME.finditer(content, skip):
-                        if not any(a <= candidate.start() < b for a, b, _hide in items):
-                            name, opener = candidate.group(1).lower(), candidate
-                            break
+                    # The tag is the item that check found, at the "<" it stopped at.
+                    # A "<" in a code span, in a hidden range or after a backslash
+                    # starts no tag there, and none is searched for here.
+                    opener = TAG_NAME.match(content, wrap)
+                    name = opener.group(1).lower() if opener else None
                     # The value is searched from the tag's name on, so an "=" in the
                     # prose before the tag is not read as the tag's.
                     begin = _open_tag_value_start(content, opener.end()) if opener else len(content)
@@ -2349,6 +2355,8 @@ def lint(text, filename="<stdin>"):
                             hidden.append((begin, len(line)))
                         _end, open_quote, _closed = _rest_of_open_tag(content, begin, '')
                         open_tag = (name, open_quote or NO_QUOTE)
+                    else:
+                        open_tag = None  # no tag, or one GitHub shows as text
                 else:
                     open_tag = None
             elif is_table:
@@ -3233,6 +3241,21 @@ def selftest():
                        ("<details>\nSet x = <b>value</b>; then <span\n title=\"hint\">continue.</span>\n</details>", [(2, 21)]),
                        ("<details>\nx = 'visible; <span title=\"open\nvalue\">Text; here.\n</details>", [(2, 13), (3, 12)]),
                        ("<details>\n<span\n class=\"note\"\n title=\"a; b\">Text\n</details>", []),
+                       # The seventh round gave the ">" that ends a line twice more, and
+                       # a tag-like opener in a code span before the wrapped tag. The
+                       # tag is read from the "<" that _wrapping_item_start stopped at,
+                       # never by a second search: the one skipped the code span, and
+                       # the other did not.
+                       ("<details>\n<div\n  class=\"a\">\nVisible; prose.\n</details>", [(4, 8)]),
+                       ("<details>\n<div\n title=\"a\">\nProse; here.\nMore; prose.\n</details>", [(4, 6), (5, 5)]),
+                       ("<details>\nUse `<span title=\"` visible; then <div title=\"b;\nc; d\">Prose; here.\n</details>", [(2, 28), (3, 12)]),
+                       # ... also after a backslash, and when the tag-like text carries
+                       # the name of a tag GitHub escapes: the real tag is the one read.
+                       ("<details>\nx \\<span title=\" y; z <div title=\"b;\nc; d\">Prose; here.\n</details>", [(2, 19), (3, 12)]),
+                       ("<details>\nUse `<div x=\"` y; <title style=\"b;\nc; d\">Prose; here.\n</details>", [(2, 17), (2, 34), (3, 2), (3, 12)]),
+                       # A line that closes a tag can hold a tag GitHub shows as text
+                       # next. Its values are prose, and the closed tag swallows nothing.
+                       ("<details>\n<div\n  title=\"a;\"> <title style=\"b;\nc; d\">Prose; here.\n</details>", [(3, 30), (4, 2), (4, 12)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
