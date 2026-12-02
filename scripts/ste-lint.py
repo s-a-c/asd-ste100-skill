@@ -1968,6 +1968,10 @@ def lint(text, filename="<stdin>"):
     # attribute value is inside or NO_QUOTE). None while no tag is open. The name
     # decides whether GitHub escapes the tag as text (tagfilter), so shows its values.
     open_tag = None
+    # The closer of a comment, a processing instruction, a declaration or a CDATA
+    # section that a line of the HTML block began and did not end. None while the
+    # block is in none. No tag opens before that closer.
+    open_comment = None
     in_paragraph = False
     # content indent of the open list item, so its indented lines are not code
     list_indent = 0
@@ -2118,6 +2122,7 @@ def lint(text, filename="<stdin>"):
                 html_depth = line_depth
             if not in_html or not was_html:
                 open_tag = None  # no block, or a new one: no open tag carries over
+                open_comment = None
         if in_html:
             # An HTML block holds literal text until it ends, so no fence opens in it.
             is_fence = False
@@ -2284,6 +2289,15 @@ def lint(text, filename="<stdin>"):
                 _levels, content_text = _strip_quotes(segment, html_depth)
                 skip = len(segment) - len(content_text)
                 content = segment
+                if open_comment is not None:
+                    # The block is in a comment, a processing instruction, a
+                    # declaration or a CDATA section that an earlier line began.
+                    # It ends on this line at the earliest. Nothing before its
+                    # closer opens a tag: the tag would outlive it, and hide the
+                    # prose after it. The text in it stays as it was read before.
+                    end = content.find(open_comment, skip)
+                    skip = len(content) if end < 0 else end + len(open_comment)
+                    open_comment = None if end >= 0 else open_comment
                 if open_tag is not None:
                     # The line continues an open tag. From the start of the content
                     # to the tag's ">" is the rest of it. GitHub escapes some tags as
@@ -2305,13 +2319,15 @@ def lint(text, filename="<stdin>"):
                 # The items of what is left, masked as _mask_code_spans masks one:
                 # each whole item is hidden, and each attribute value is filled. An
                 # item that starts inside an item already taken is text there, and
-                # is text here: a tag opener inside a comment opens no tag.
+                # is text here: a tag opener inside a comment opens no tag. One
+                # that starts inside a code span is passed over there, and here:
+                # its "<" is blank in the masked line.
+                line = list(_mask_inline_code(content))
                 items, done = [], 0
                 for a, b, hide in _inline_html_atoms(content[skip:]):
-                    if a >= done:
+                    if a >= done and line[a + skip] == "<":
                         items.append((a, b, hide))
                         done = b
-                line = list(_mask_inline_code(content))
                 hidden.extend((a + skip, b + skip) for a, b, _hide in items)
                 for a, b, hide in items:
                     for left, right in hide:
@@ -2356,6 +2372,13 @@ def lint(text, filename="<stdin>"):
                         open_tag = (name, open_quote or NO_QUOTE)
                     else:
                         open_tag = None  # no tag, or one GitHub shows as text
+                        if opener is None:
+                            # The item is a comment, a processing instruction, a
+                            # declaration or a CDATA section that runs on past the
+                            # end of the line. Its closer is carried: a tag inside
+                            # it opens none that outlives it.
+                            open_comment = next(closer for starter, closer in INLINE_HTML_OTHER
+                                                if starter.match(content, wrap))
                 else:
                     open_tag = None
             elif is_table:
@@ -3268,6 +3291,21 @@ def selftest():
                        # ... with an "=" inside the value the line closed, either way round.
                        ("<details>\n<div title=\"a\nb='c\" class\n id=\"d; e\">Prose; here.\n</details>", [(4, 17)]),
                        ("<details>\n<div title='a\nb=\"c' class\n id='d; e'>Prose; here.\n</details>", [(4, 17)]),
+                       # An item that starts inside a code span is passed over, as in
+                       # _mask_code_spans. A tag-like opener in one hides no prose after it.
+                       ("<details>\nUse `<span title=\"`Text; here.\">\n</details>", [(2, 24)]),
+                       ("<details>\nUse `<span title=\"` visible; then <div title=\"b; c\">Prose; here.\n</details>", [(2, 28), (2, 58)]),
+                       # A comment, a processing instruction, a declaration or a CDATA
+                       # section that runs on past its line carries its closer. No tag
+                       # opens inside it: the tag would outlive it and hide the prose
+                       # after it. The text in it is read as it was before.
+                       ("<details>\n<!--\n<div title=\"\n-->\nText; here.\n</details>", [(5, 5)]),
+                       ("<details>\n<?xml\n<div title=\"\n?>\nText; here.\n</details>", [(5, 5)]),
+                       ("<details>\n<!--\n<div title=\"a;\n--> Text; here.\n</details>", [(3, 14), (4, 9)]),
+                       ("<details>\n<!-- x\n--> <div title=\"b;\nc; d\">Prose; here.\n</details>", [(4, 12)]),
+                       ("<details>\n<!--\n<div title=\"a;\n\nProse; here.", [(3, 14), (5, 6)]),
+                       # ... and lives no longer than the block, as an open tag does.
+                       ("<details>\n<!--\n\n<div title=\"a;\nb\">Text; here.\n</details>", [(5, 8)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
