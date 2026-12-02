@@ -2282,7 +2282,7 @@ def lint(text, filename="<stdin>"):
                 # as the inline path masks them. The block sits in html_depth quote
                 # levels, and a ">" beyond them is the block's own text.
                 _levels, content_text = _strip_quotes(segment, html_depth)
-                content_start = skip = len(segment) - len(content_text)
+                skip = len(segment) - len(content_text)
                 content = segment
                 if open_tag is not None:
                     # The line continues an open tag. From the start of the content
@@ -2322,12 +2322,11 @@ def lint(text, filename="<stdin>"):
                     open_tag = (open_tag[0], carried_open)
                 elif open_tag is not None and tag_open:
                     # The line continues an open tag, closes no quote, and ended
-                    # inside it. Does it end inside a value, at an "=" whose value is
-                    # not complete on the line? Only the rest of the tag is searched:
-                    # an "=" after a ">" that closed the tag is prose.
-                    begin = _open_tag_value_start(segment, content_start, skip)
-                    _end, open_quote, _closed = _rest_of_open_tag(segment, begin, '')
-                    open_tag = (open_tag[0], open_quote or NO_QUOTE)
+                    # inside it. The walk read the whole rest of the tag and found
+                    # no quote open at its end, so the next line starts in none.
+                    # The values are not read again for one: a quote inside a value
+                    # this line closed would open one then, and hide what follows.
+                    open_tag = (open_tag[0], NO_QUOTE)
                 elif not tag_open and (wrap := _wrapping_item_start(content, line, hidden, skip)) is not None:
                     # The line opens an item and does not end it. GitHub lets the white
                     # space between the parts of a tag hold a line break, so its value
@@ -3256,6 +3255,16 @@ def selftest():
                        # A line that closes a tag can hold a tag GitHub shows as text
                        # next. Its values are prose, and the closed tag swallows nothing.
                        ("<details>\n<div\n  title=\"a;\"> <title style=\"b;\nc; d\">Prose; here.\n</details>", [(3, 30), (4, 2), (4, 12)]),
+                       # The eighth round gave a complete tag before the unfinished one,
+                       # with an "=" in the prose between, and the line above again.
+                       # Both read the tag from where the check stopped.
+                       ("<details>\n<div\n title=\"a\"> <b>Text x=one; two. <span\n title=\"hint\">Next; here.\n</details>", [(3, 26), (4, 19)]),
+                       ("<details>\n<div\n title=\"a\"> <title style=\"b;\nc; d\">Prose; here.\n</details>", [(3, 28), (4, 2), (4, 12)]),
+                       # A continuation line that closes no quote carries none. Its
+                       # values are not read again for one: a quote inside a value the
+                       # line closed would open one then, and hide the prose after.
+                       ("<details>\n<div title='first\nx=\"y' class\nid=z>Text; here.\nProse; here.\n</details>", [(4, 10), (5, 6)]),
+                       ("<details>\n<div title=\"first\nx='y \"z\" w\" class\nid=z>Text; here.\nProse; here.\n</details>", [(4, 10), (5, 6)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
