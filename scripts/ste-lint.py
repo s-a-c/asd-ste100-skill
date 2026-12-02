@@ -3205,11 +3205,13 @@ def selftest():
                        ("<details>\nx = <b>1</b> and Text; here. <div\n  title=\"a; b\"> c; d\n</details>", [(2, 22), (3, 18)]),
                        # The tagfilter is not case-sensitive, for a wrapped tag as inline.
                        ("<details>\n<TITLE\n   style=\"x; y\"> z\n</details>", [(3, 12)]),
-                       # An item that starts inside an item already taken does not apply, as
-                       # in _mask_code_spans: a comment opener in a value opens no comment,
-                       # and a tag opener inside a comment opens no tag. The second is the
-                       # inline case further down, in a block.
+                       # A comment opener inside a value opens no comment, with its closer
+                       # on the line or without it, and a tag opener inside a comment opens
+                       # no tag. An item that starts inside an item already taken is text,
+                       # as in _mask_code_spans. The third is the inline case further down,
+                       # in a block.
                        ("<details>\n<div title=\"a <!-- b\"> c; d\n\nProse; here.\n</details>", [(2, 25), (4, 6)]),
+                       ("<details>\n<span title=\"<!--\">Prose; here. <!-- -->\n</details>", [(2, 25)]),
                        ("<details>\nx <!-- <a b=\" --> c; <d e=\"> f\n</details>", [(2, 20)]),
                        # A continuation line can hold a whole attribute and no ">": the tag
                        # stays open until a ">" outside a quote closes it.
@@ -3223,6 +3225,14 @@ def selftest():
                        # tag has no ">" there, so _inline_html_atoms reads no tag yet.
                        ("<details>\n<div title=\"a; b\"\n>Prose; here.\n</details>", [(3, 7)]),
                        ("<details>\nx = 1; y <div title=\"a; b\"\n>Text; here.\n</details>", [(2, 6), (3, 6)]),
+                       # The other lines the review of this gave, each as it was given.
+                       ("<details>\n<div title=\"a\nb\">Text x=\nProse; here.\n</details>", [(4, 6)]),
+                       ("<details>\n<div title=\"a;\nb\"> x =\nProse; here.\n</details>", [(4, 6)]),
+                       ("<details>\n<TITLE style=\"x;\ny; z\">Text; here.\n</details>", [(2, 16), (3, 2), (3, 11)]),
+                       ("<details>\n<TITLE\n style=\"a;b\">\n</details>", [(3, 10)]),
+                       ("<details>\nSet x = <b>value</b>; then <span\n title=\"hint\">continue.</span>\n</details>", [(2, 21)]),
+                       ("<details>\nx = 'visible; <span title=\"open\nvalue\">Text; here.\n</details>", [(2, 13), (3, 12)]),
+                       ("<details>\n<span\n class=\"note\"\n title=\"a; b\">Text\n</details>", []),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
