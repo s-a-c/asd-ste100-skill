@@ -2415,7 +2415,9 @@ def lint(text, filename="<stdin>"):
                         line = "".join(values)
                         if begin < len(line):
                             line = line[:begin] + "_" * (len(line) - begin)
-                            hidden.append((begin, len(line)))
+                        # The whole tag on the line is hidden from the emphasis view, as an
+                        # item is: a "_" in it, written or filled, opens no emphasis run.
+                        hidden.append((wrap, len(line)))
                         _end, open_quote, _closed = _rest_of_open_tag(content, begin, '')
                         open_tag = (name, open_quote or NO_QUOTE)
                     else:
@@ -3400,6 +3402,16 @@ def selftest():
                        (f'See <span title="_a">x</span> file._ then the {words} words go on.', 1)):
         findings, _ = lint(text)
         assert [f["line"] for f in findings if f["rule"] == "long-sentence"] == [line], (text, findings)
+    # ... and for a tag that wraps, with its values complete on its first line. The
+    # tag's range on the line is hidden too, so a "_" in one of them, written over
+    # unchanged, opens no run with a "_" in the prose before the tag.
+    lead = "A lead ends._) The " + " ".join(f"word{i}" for i in range(21)) + " end. "
+    for text in (f'<details>\n{lead}<span title="a_"\n>\n</details>',
+                 f'<details>\n{lead}<span title="ab"\n>\n</details>',
+                 f'<details>\n{lead}<span data-x="b_" title="a_"\n>\n</details>',
+                 f'<details>\n{lead}<span title="a_" class=\n>\n</details>'):
+        findings, _ = lint(text)
+        assert [f["line"] for f in findings if f["rule"] == "long-sentence"] == [2], (text, findings)
     findings, _ = lint("Press [stop](https://x.io); then wait. Use & ; here.")
     assert [f["col"] for f in findings if f["rule"] == "semicolon"] == [27, 46], findings
     # an indented code block is code, also in a quote and under a list item
