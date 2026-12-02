@@ -3265,6 +3265,9 @@ def selftest():
                        # line closed would open one then, and hide the prose after.
                        ("<details>\n<div title='first\nx=\"y' class\nid=z>Text; here.\nProse; here.\n</details>", [(4, 10), (5, 6)]),
                        ("<details>\n<div title=\"first\nx='y \"z\" w\" class\nid=z>Text; here.\nProse; here.\n</details>", [(4, 10), (5, 6)]),
+                       # ... with an "=" inside the value the line closed, either way round.
+                       ("<details>\n<div title=\"a\nb='c\" class\n id=\"d; e\">Prose; here.\n</details>", [(4, 17)]),
+                       ("<details>\n<div title='a\nb=\"c' class\n id='d; e'>Prose; here.\n</details>", [(4, 17)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
