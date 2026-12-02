@@ -496,36 +496,53 @@ def _inline_html_other(line):
     return found
 
 
-NO_QUOTE = object()  # an open tag whose attribute value is in no quote
+NO_QUOTE = object()  # an open tag between its attributes: no value is being read
+AT_EQUALS = object()  # an open tag whose line ended at an "=": the next line brings its value
 TAG_NAME = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)")
 
 
-def _rest_of_open_tag(source, start, quote):
-    """Return (end of the open tag in SOURCE, the quote still open at the end of
-    the line, whether the tag is closed).
+def _rest_of_open_tag(source, start, state):
+    """Return (end of the open tag in SOURCE, its state at the end of the line,
+    whether the tag is closed).
 
     START is where the rest of an open tag begins in SOURCE: on a line that
     continues the tag, the start of its content; on the line that opens the tag
-    and does not end it, the "=" whose attribute value is not complete. The rest
-    runs to the first ">" that no quoted attribute value holds: END is just
-    after it, and CLOSED is True. QUOTE is the quote such a value is inside,
-    '"' or "'". GitHub lets the white space between the parts of a tag hold a
-    line break, so the tag can end on a later line: END is then len(SOURCE),
-    CLOSED is False, and QUOTE is the quote to carry on. END alone does not
-    tell a tag that closed at the end of its line from one that is open still.
+    and does not end it, the "=" whose attribute value is not complete. STATE is
+    what the line before left: NO_QUOTE between the tag's attributes, AT_EQUALS
+    after an "=" whose value the next line brings, or '"' or "'" inside a quoted
+    value. The rest runs to the first ">" that no quoted value holds: END is
+    just after it, and CLOSED is True. A quoted value begins only where a value
+    starts, after an "=": a quote anywhere else in a tag is an ordinary
+    character, as the apostrophe is in data=don't.
+    GitHub lets the white space between the parts of a tag hold a line break, so
+    the tag can end on a later line: END is then len(SOURCE), CLOSED is False,
+    and STATE is the state to carry on. END alone does not tell a tag that
+    closed at the end of its line from one that is open still.
     """
-    pos = start
+    quote, pos = '', start
+    if state is AT_EQUALS:
+        while pos < len(source) and source[pos] in " \t":
+            pos += 1
+        if pos < len(source) and source[pos] in "\"'":
+            quote, pos = source[pos], pos + 1
+    elif state is not None and state is not NO_QUOTE:
+        quote = state
     while pos < len(source):
         ch = source[pos]
         if quote:
             if ch == quote:
                 quote = ''
         elif ch == '>':
-            return pos + 1, quote, True
-        elif ch == '"' or ch == "'":
-            quote = ch
+            return pos + 1, NO_QUOTE, True
+        elif ch == '=':
+            after = source[pos + 1:].lstrip(" \t")
+            if not after:
+                return len(source), AT_EQUALS, False
+            if after[0] in "\"'":
+                quote, pos = after[0], len(source) - len(after) + 1
+                continue
         pos += 1
-    return len(source), quote, False
+    return len(source), quote or NO_QUOTE, False
 
 
 def _open_tag_value_start(source, start, end=None):
@@ -1190,6 +1207,24 @@ def _strip_quotes(line, depth=None):
             break
         levels, pos = levels + 1, level.end()
     return levels, line[pos:]
+
+
+def _quote_prefix_end(line, depth):
+    """Return where in LINE, as written, the block quote prefix of DEPTH levels
+    ends.
+
+    The levels are read as the rest of the linter reads them, on the line with
+    its tabs expanded to four. That place is then found again in the line as
+    written, so the columns of what follows stay true. A tab between two ">"
+    is white space there, and stops QUOTE_LEVEL here.
+    """
+    expanded = line.expandtabs(4)
+    target = len(expanded) - len(_strip_quotes(expanded, depth)[1])
+    pos = column = 0
+    while pos < len(line) and column < target:
+        column += 4 - column % 4 if line[pos] == "\t" else 1
+        pos += 1
+    return pos
 
 
 def _indent_width(text):
@@ -2340,9 +2375,9 @@ def lint(text, filename="<stdin>"):
                 # blanked. Its tags, autolinks and comments are inline HTML to
                 # GitHub, which shows none of an attribute value: they are masked
                 # as the inline path masks them. The block sits in html_depth quote
-                # levels, and a ">" beyond them is the block's own text.
-                _levels, content_text = _strip_quotes(segment, html_depth)
-                skip = len(segment) - len(content_text)
+                # levels, and a ">" beyond them is the block's own text. The prefix
+                # is measured as the block's own reading measures it, tab or no tab.
+                skip = _quote_prefix_end(segment, html_depth)
                 content = segment
                 if open_comment is not None:
                     # The block is in a comment, a processing instruction, a
@@ -2356,20 +2391,15 @@ def lint(text, filename="<stdin>"):
                 if open_tag is not None:
                     # The line continues an open tag. From the start of the content
                     # to the tag's ">" is the rest of it. GitHub escapes some tags as
-                    # text (tagfilter): the rest of such a tag stays visible.
-                    rest, open_quote, closed = _rest_of_open_tag(segment, skip,
-                                                                 '' if open_tag[1] is NO_QUOTE else open_tag[1])
+                    # text (tagfilter): the rest of such a tag stays visible. The tag
+                    # is still open when no ">" outside a value closed it on the line.
+                    rest, end_state, closed = _rest_of_open_tag(segment, skip, open_tag[1])
                     if open_tag[0] not in FILTERED_TAGS:
                         content = segment[:skip] + "_" * (rest - skip) + segment[rest:]
                         hidden.append((skip, rest))
                     skip = rest
-                    carried_open = open_quote
-                    # The tag is still open when the line ended inside it: a quote is
-                    # open, or no ">" outside a quote closed it. One that ends the
-                    # line closed it, though the rest then runs to the line's end.
-                    tag_open = bool(open_quote) or not closed
+                    tag_open = not closed
                 else:
-                    carried_open = None
                     tag_open = False
                 # The items of what is left, with the line's code spans, read as
                 # _mask_code_spans reads a line and in its order: each whole item
@@ -2382,15 +2412,13 @@ def lint(text, filename="<stdin>"):
                         line[left:right] = [c if c.isspace() else "_" for c in content[left:right]]
                 hidden.sort()
                 line = _mask_non_prose("".join(line), hidden)
-                if carried_open:
-                    open_tag = (open_tag[0], carried_open)
-                elif open_tag is not None and tag_open:
-                    # The line continues an open tag, closes no quote, and ended
-                    # inside it. The walk read the whole rest of the tag and found
-                    # no quote open at its end, so the next line starts in none.
-                    # The values are not read again for one: a quote inside a value
-                    # this line closed would open one then, and hide what follows.
-                    open_tag = (open_tag[0], NO_QUOTE)
+                if open_tag is not None and tag_open:
+                    # The line continues an open tag and ended inside it. What it
+                    # ended in is carried, and nothing is read a second time: a
+                    # quoted value, an "=" whose value the next line brings, or the
+                    # space between two attributes. A value read again from no
+                    # state would find a quote the first reading closed.
+                    open_tag = (open_tag[0], end_state)
                 elif not tag_open and (wrap := _wrapping_item_start(content, line, hidden, skip)) is not None:
                     # The line opens an item and does not end it. GitHub lets the white
                     # space between the parts of a tag hold a line break, so its value
@@ -2418,8 +2446,8 @@ def lint(text, filename="<stdin>"):
                         # The whole tag on the line is hidden from the emphasis view, as an
                         # item is: a "_" in it, written or filled, opens no emphasis run.
                         hidden.append((wrap, len(line)))
-                        _end, open_quote, _closed = _rest_of_open_tag(content, begin, '')
-                        open_tag = (name, open_quote or NO_QUOTE)
+                        _end, end_state, _closed = _rest_of_open_tag(content, begin, NO_QUOTE)
+                        open_tag = (name, end_state)
                     else:
                         open_tag = None  # no tag, or one GitHub shows as text
                         if opener is None:
@@ -3374,6 +3402,20 @@ def selftest():
                        ("<details>\n<!--\n` --> Prose; here. `\n</details>", [(3, 12)]),
                        ("> <details>\n> <!--\n> `` --> Prose; here. ``\n> </details>", [(3, 15)]),
                        ("<details>\n<!--\n--> See `x; y` z; w\n</details>", [(3, 17)]),
+                       # The quote prefix is measured on the line with its tabs expanded,
+                       # as the block's own reading measures it, and found again in the
+                       # line as written. A tab between two ">" does not stop it.
+                       (">\t> <details>\n>\t> <div\n>\t> title=\"<span title='\n>\t> \">Text; here.\n>\t> More; here.\n>\t> </details>", [(4, 11), (5, 9)]),
+                       (">\t><details>\n>\t><div title=\"a;\n>\t>b\">Text; here.\n>\t></details>", [(3, 11)]),
+                       (">\t> <details>\n>\t> <div\n>\t> >Text; here.\n>\t> x=foo; bar\n>\t> </details>", [(3, 10), (4, 10)]),
+                       # A quote opens a value only where one starts, after an "=". In an
+                       # unquoted value it is an ordinary character, and the ">" after it
+                       # closes the tag. An "=" at the end of a line is carried: the next
+                       # line brings the value, and a ">" inside it is not the tag's.
+                       ("<details>\n<div\n data=don't>Text; here.\nMore; prose.\n</details>", [(3, 17), (4, 5)]),
+                       ("<details>\n<div\n data=a\"b>Text; here.\nMore; prose.\n</details>", [(3, 15), (4, 5)]),
+                       ("<details>\n<div title=\n\"a > b; c\">Text; here.\n</details>", [(3, 16)]),
+                       ("<details>\n<div title=\n'a > b; c'>Text; here.\n</details>", [(3, 16)]),
                        ("<a href=\"](x ';')\"> a; b", [(1, 22)]),
                        ("x <b a=\";<b a=\"</b> y", [(1, 9)]),
                        # GitHub shows a tag that its tagfilter escapes as text
